@@ -626,17 +626,17 @@
         (t (fail l2 "expected a (git \"...\") or (path \"...\") source, found neither; add one")))))
 
   ;; Reads a (deps ...) or (overrides ...) list, rejecting a name that appears twice.
-  (def- requirements-loop ((label str) (a (list any)) (override-p bool) (seen (list str)) (acc (list any))) -> (list any)
+  (def- requirements-loop ((label str) (a (list any)) (override-p bool) (seen any) (acc (list any))) -> (list any)
     (if (null a) (reverse acc)
       (let ((r (parse-requirement label (car a) override-p)))
-        (if (str-in-p (ms r "name") seen)
+        (if (has seen (ms r "name"))
           (fail label (cat "expected each " (if override-p "override" "dependency") " name once, found '"
                            (ms r "name") "' twice; remove the duplicate"))
-          (requirements-loop label (cdr a) override-p (cons (ms r "name") seen) (cons r acc))))))
+          (requirements-loop label (cdr a) override-p (put seen (ms r "name") t) (cons r acc))))))
 
   ;; Reads an optional (deps ...) or (overrides ...) field.
   (def- requirements ((label str) (m any) (field str) (override-p bool)) -> (list any)
-    (if (has m field) (requirements-loop label (args (get m field)) override-p nil nil) nil))
+    (if (has m field) (requirements-loop label (args (get m field)) override-p (map) nil) nil))
 
   ;; Parses and checks one alien.sexp manifest. The tree checks that need files on disk happen later.
   (def parse-manifest ((label str) (txt str)) -> any

@@ -229,14 +229,19 @@
         "-c" "submodule.recurse=false"
         "--literal-pathspecs")))
 
-;; Runs Git with a scrubbed environment. secs above zero bounds network work; local reads pass zero.
+;; Runs Git with a scrubbed environment inside an isolated repository directory. secs above zero bounds
+;; network work; local reads pass zero.
 (def- git-run ((ctx any) (label str) (secs i64) (dir str) (args (list str))) -> any (!fs-ro !exec !try)
   (let ((git (ms ctx "git")))
-    (if (fx= (len git) 0)
-      (error (cat label ": expected Git on this machine, found none; install Git and run the command again"))
-      (let* ((argv (append (append (git-env-argv ctx) (git-common git args))
-                           (append (if (fx> (len dir) 0) (list "-C" dir) nil) args))))
-        (run-argv (if (fx> secs 0) (with-timeout ctx label secs argv) argv) "")))))
+    (cond
+      ((fx= (len git) 0)
+       (error (cat label ": expected Git on this machine, found none; install Git and run the command again")))
+      ((fx= (len dir) 0)
+       (error (cat label ": expected an isolated repository directory for Git, found none")))
+      (t
+       (let* ((argv (append (append (git-env-argv ctx) (git-common git args))
+                            (append (list "-C" dir) args))))
+         (run-argv (if (fx> secs 0) (with-timeout ctx label secs argv) argv) ""))))))
 
 ;; The first useful line of Git's stderr, cleaned for an error message.
 (def- git-diag ((res any)) -> str
@@ -298,10 +303,20 @@
     (progn (check-mirror-tree label p (dir-names p))
            (write-atomic label (join2 p "config") (mirror-config) 420) p)))
 
+;; Creates a minimal hardened bare repository without invoking git init in the caller's directory, so no
+;; ambient repository config or hook templates can enter the directory.
+(def- init-bare-dir ((label str) (dir str)) -> str (!fs-ro !fs !try)
+  (progn (ensure-chain (list dir (join2 dir "objects") (join2 dir "objects/info") (join2 dir "objects/pack")
+                             (join2 dir "refs") (join2 dir "refs/heads") (join2 dir "refs/tags")))
+         (write-atomic label (join2 dir "HEAD") "ref: refs/heads/main\n" 420)
+         (write-atomic label (join2 dir "config") (mirror-config) 420)
+         dir))
+
 ;; Creates or claims the bare mirror for a URL. A new mirror starts in staging and renames into place, and an
 ;; entry a concurrent run published first gets claimed and checked instead of replaced.
 (def- ensure-mirror ((ctx any) (label str) (url str)) -> str (!fs-ro !fs !exec !try)
-  (let ((p (mirror-path ctx url)) (k (kind (mirror-path ctx url))))
+  (let ((p (mirror-path ctx url))
+        (k (kind (mirror-path ctx url))))
     (cond
       ((equal k "dir") (claim-mirror label p))
       ((not (equal k "missing"))
@@ -309,15 +324,15 @@
                    "; move it aside and run the command again")))
       (t
        (let* ((stage (join2 (join2 (cache-v1 ctx) "tmp") (cat "mirror-" (rand-suffix))))
-              (res (git-run ctx label 0 "" (list "init" "--bare" "--quiet" "--" stage))))
-         (if (not (fx= (at res 0) 0))
-           (progn (remove-tree ctx stage)
-                  (error (cat label ": expected to create a bare Git mirror, but " (git-diag res) "; check the cache directory")))
-           (progn (write-atomic label (join2 stage "config") (mirror-config) 420)
-                  (if (sys-rename stage p) p
-                    (progn (remove-tree ctx stage)
-                           (if (equal (kind p) "dir") (claim-mirror label p)
-                             (error (cat label ": expected to publish the bare mirror " p ", but the rename failed; run the command again"))))))))))))
+              (init-r (xa-try (lambda () (init-bare-dir label stage)))))
+         (cond
+           ((not (eq (at init-r 0) 'ok))
+            (progn (remove-tree ctx stage) (error (at init-r 1))))
+           ((sys-rename stage p) p)
+           (t
+            (progn (remove-tree ctx stage)
+                   (if (equal (kind p) "dir") (claim-mirror label p)
+                     (error (cat label ": expected to publish the bare mirror " p ", but the rename failed; run the command again")))))))))))
 
 ;; True when the mirror already holds a commit object.
 (def- mirror-has-commit ((ctx any) (label str) (mirror str) (commit str)) -> bool (!fs-ro !exec !try)
@@ -344,25 +359,32 @@
                         "'; SHA-256 Git repositories are not supported in v1"))
             (ls-remote-loop label (cdr lines) (put m the-name oid))))))))
 
-;; Resolves a ref through ls-remote for the one tag or branch asked for. A tag wins over a branch of the same
-;; name, an annotated tag peels to its commit, and a missing repository stays distinct from a missing ref.
-(def- resolve-ref-remote ((ctx any) (label str) (url str) (ref str)) -> any (!fs-ro !exec !try)
+;; Resolves a ref through ls-remote for the one tag or branch asked for. Runs inside a fresh hardened bare
+;; directory so ambient repository-local config in the caller's cwd or project cannot affect lookup.
+(def- resolve-ref-remote ((ctx any) (label str) (url str) (ref str)) -> any (!fs-ro !fs !exec !try)
   (let* ((tag (cat "refs/tags/" ref)) (head (cat "refs/heads/" ref))
-         (r (git-run ctx label 300 "" (list "ls-remote" "--end-of-options" url tag (cat tag "^{}") head))))
-    (cond
-      ((fx= (at r 0) 124)
-       (error (cat label ": expected " url " to answer within 300 seconds, but the fetch timed out; check the network and run the command again")))
-      ((not (fx= (at r 0) 0))
-       (error (cat label ": expected to reach the repository " url ", but " (git-diag r)
-                   "; check the URL and your access, then run the command again")))
-      (t
-       (let ((m (ls-remote-loop label (s/split-lines (at r 1)) (map))))
-         (cond
-           ((has m (cat tag "^{}")) (vec (get m (cat tag "^{}")) "tags"))
-           ((has m tag) (vec (get m tag) "tags"))
-           ((has m head) (vec (get m head) "heads"))
-           (t (error (cat label ": expected ref '" ref "' to name a tag or branch in " url
-                          ", but the repository has no such ref; fix the ref in the manifest")))))))))
+         (probe (join2 (join2 (cache-v1 ctx) "tmp") (cat "lsremote-" (rand-suffix))))
+         (res (xa-try (lambda () (progn (init-bare-dir label probe)
+                                        (git-run ctx label 300 probe
+                                                 (list "ls-remote" "--end-of-options" url tag (cat tag "^{}") head)))))))
+    (progn
+      (remove-tree ctx probe)
+      (if (not (eq (at res 0) 'ok)) (error (at res 1))
+        (let ((r (at res 1)))
+          (cond
+            ((fx= (at r 0) 124)
+             (error (cat label ": expected " url " to answer within 300 seconds, but the fetch timed out; check the network and run the command again")))
+            ((not (fx= (at r 0) 0))
+             (error (cat label ": expected to reach the repository " url ", but " (git-diag r)
+                         "; check the URL and your access, then run the command again")))
+            (t
+             (let ((m (ls-remote-loop label (s/split-lines (at r 1)) (map))))
+               (cond
+                 ((has m (cat tag "^{}")) (vec (get m (cat tag "^{}")) "tags"))
+                 ((has m tag) (vec (get m tag) "tags"))
+                 ((has m head) (vec (get m head) "heads"))
+                 (t (error (cat label ": expected ref '" ref "' to name a tag or branch in " url
+                                ", but the repository has no such ref; fix the ref in the manifest"))))))))))))
 
 ;; Resolves a ref from the mirror alone. Offline work uses what is already here and names what is not.
 (def- resolve-ref-offline ((ctx any) (label str) (url str) (ref str)) -> any (!fs-ro !fs !exec !try)
@@ -733,6 +755,22 @@
          (present-listed project (cdr ps) (cons (car ps) acc)))
         (t (present-listed project (cdr ps) acc))))
 
+;; Walks every component of a root library path with lstat, refusing links and non-directories in any parent
+;; or final component. Returns "dir" when present as real directories, or "missing" when absent.
+(def- check-root-lib-path ((project str) (lib str) (prefix str) (comps (list str))) -> str (!fs-ro !try)
+  (let* ((rel (if (fx= (len prefix) 0) (car comps) (cat prefix "/" (car comps))))
+         (k (kind (join2 project rel))))
+    (cond
+      ((equal k "missing") "missing")
+      ((equal k "dir")
+       (if (null (cdr comps)) "dir" (check-root-lib-path project lib rel (cdr comps))))
+      ((null (cdr comps))
+       (error (cat "root manifest: expected the library '" lib "' to be a directory or absent, found a " k
+                   "; fix the lib field or move that entry aside")))
+      (t
+       (error (cat "root manifest: expected real directories along the library path '" lib
+                   "', found a " k " at '" rel "'; remove symlinks and non-directories from the library path"))))))
+
 ;; Loads the root manifest and its modules. A root without a library directory exposes no modules and needs
 ;; no namespace, which is the shape of an application or a repository carrying only a toolchain pin.
 (def- load-root ((ctx any)) -> any (!fs-ro !try)
@@ -740,13 +778,10 @@
          (project (ms ctx "project"))
          (lib (ms manifest "lib"))
          (lib-path (join2 project lib))
-         (k (kind lib-path))
+         (k (check-root-lib-path project lib "" (s/split-char lib 47)))
          (lib-paths (cond
                       ((equal k "missing") nil)
-                      ((equal k "dir")
-                       (map-prefix lib (walk-root-lib lib-path "" (dir-names lib-path) nil) nil))
-                      (t (error (cat "root manifest: expected the library '" lib "' to be a directory or absent, found a " k
-                                     "; fix the lib field or move that entry aside")))))
+                      (t (map-prefix lib (walk-root-lib lib-path "" (dir-names lib-path) nil) nil))))
          (paths (append (list "alien.sexp")
                         (append lib-paths
                                 (present-listed project
@@ -969,6 +1004,21 @@
               (core/chain-render chain) " names " (core/source-description src)
               "; a transitive dependency cannot name a directory on your disk, so use a root override if you need a local copy")))
 
+;; Empty functional FIFO queue represented as #(front back).
+(def- q-empty () -> any (vec nil nil))
+
+;; Enqueues x in O(1) time.
+(def- q-push ((q any) (x str)) -> any (vec (at q 0) (cons x (at q 1))))
+
+;; Dequeues the oldest item in amortized O(1) time, returning #(item next-queue) or nil when empty.
+(def- q-pop ((q any)) -> any
+  (cond
+    ((pairp (at q 0)) (vec (car (at q 0)) (vec (cdr (at q 0)) (at q 1))))
+    ((pairp (at q 1))
+     (let ((front (reverse (at q 1))))
+       (vec (car front) (vec (cdr front) nil))))
+    (t nil)))
+
 ;; Registers one requirement without fetching it. Cycles, self-dependencies, dependencies on the root, and
 ;; conflicts all stop here, which means a diamond is settled from manifests alone before either side fetches.
 (def- register-one ((work any) (state any) (consumer str) (req any) (chain (list str))) -> any
@@ -1009,7 +1059,7 @@
                                             "wanted" wanted)
                                             "source" (if (null override) wanted (mg override "source")))))
                                 "names" (cons the-name (mg state "names")))
-                           "queue" (append (mg state "queue") (list the-name)))
+                           "queue" (q-push (mg state "queue") the-name))
                       consumer the-name (mg req "max-caps")))))))))
 
 ;; Registers a consumer's requirements in name order, so errors don't depend on declaration order.
@@ -1020,35 +1070,35 @@
 ;; Fetches queued packages in the order their requirements arrived. The local-source check for a first
 ;; requirement waits until here, so conflicting siblings report the conflict rather than one side's spelling.
 (def- resolve-queue ((ctx any) (work any) (state any)) -> any (!io !fs-ro !fs !exec !try)
-  (if (null (mg state "queue")) state
-    (let* ((the-name (car (mg state "queue")))
-           (label (cat "package '" the-name "'"))
-           (chosen (get (mg state "chosen") the-name))
-           (override (get-or (mg work "overrides") the-name nil))
-           (state0 (put state "queue" (cdr (mg state "queue")))))
-      (cond
-        ((and (null override) (not (equal (ms chosen "consumer") (ms work "root-name")))
-              (core/source-local-p (mg chosen "wanted")))
-         (local-source-error the-name (mg chosen "chain") (mg chosen "wanted")))
-        (t
-         (let* ((old (get-or (mg work "old") the-name nil))
-                (update-p (or (mg work "update-all") (equal (ms work "update-name") the-name)))
-                (got (resolve-package-tree ctx label the-name (mg chosen "source") old update-p))
-                (pkg (package-from-tree label the-name (mg chosen "source") (at got 0) (at got 1) (at got 2)
-                                        (not (null override))))
-                (state1 (put state0 "packages" (put (mg state0 "packages") the-name pkg))))
-           (resolve-queue ctx work
-                          (register-deps work state1 the-name
-                                         (core/sort-by-key (mg (mg pkg "manifest") "deps") "name")
-                                         (mg chosen "chain")))))))))
+  (let ((popped (q-pop (mg state "queue"))))
+    (if (null popped) state
+      (let* ((the-name (at popped 0))
+             (label (cat "package '" the-name "'"))
+             (chosen (get (mg state "chosen") the-name))
+             (override (get-or (mg work "overrides") the-name nil))
+             (state0 (put state "queue" (at popped 1))))
+        (cond
+          ((and (null override) (not (equal (ms chosen "consumer") (ms work "root-name")))
+                (core/source-local-p (mg chosen "wanted")))
+           (local-source-error the-name (mg chosen "chain") (mg chosen "wanted")))
+          (t
+           (let* ((old (get-or (mg work "old") the-name nil))
+                  (update-p (or (mg work "update-all") (equal (ms work "update-name") the-name)))
+                  (got (resolve-package-tree ctx label the-name (mg chosen "source") old update-p))
+                  (pkg (package-from-tree label the-name (mg chosen "source") (at got 0) (at got 1) (at got 2)
+                                          (not (null override))))
+                  (state1 (put state0 "packages" (put (mg state0 "packages") the-name pkg))))
+             (resolve-queue ctx work
+                            (register-deps work state1 the-name
+                                           (core/sort-by-key (mg (mg pkg "manifest") "deps") "name")
+                                           (mg chosen "chain"))))))))))
 
-;; Grants recorded for one package, sorted by consumer.
-(def- grants-for ((edges (list any)) (the-name str) (acc (list any))) -> (list any)
-  (cond ((null edges) (core/sort-by-key (reverse acc) "consumer"))
-        ((equal (ms (car edges) "name") the-name)
-         (grants-for (cdr edges) the-name
-                     (cons (put (put (map) "consumer" (ms (car edges) "consumer")) "caps" (mg (car edges) "caps")) acc)))
-        (t (grants-for (cdr edges) the-name acc))))
+;; Groups dependency edges by target package name in one pass.
+(def- group-grants ((edges (list any)) (m any)) -> any
+  (if (null edges) m
+    (let* ((e (car edges)) (the-name (ms e "name"))
+           (entry (put (put (map) "consumer" (ms e "consumer")) "caps" (mg e "caps"))))
+      (group-grants (cdr edges) (put m the-name (cons entry (get-or m the-name nil)))))))
 
 ;; Intersects grants. The first grant sets the ceiling and every other consumer can only narrow it.
 (def- ceiling-fold ((grants (list any)) (acc (list str))) -> (list str)
@@ -1065,38 +1115,57 @@
                    "); raise that (max-caps ...) after reviewing the package, or drop the dependency")))))
 
 ;; Attaches grants and the effective ceiling to each package, in name order.
-(def- finalize-packages ((state any) (names (list str)) (acc (list any))) -> (list any)
+(def- finalize-packages ((state any) (names (list str)) (grants-map any) (acc (list any))) -> (list any)
   (if (null names) (reverse acc)
     (let* ((pkg (get (mg state "packages") (car names)))
-           (grants (grants-for (mg state "edges") (car names) nil))
+           (grants (core/sort-by-key (get-or grants-map (car names) nil) "consumer"))
            (_c (check-grants pkg grants)))
-      (finalize-packages state (cdr names)
+      (finalize-packages state (cdr names) grants-map
                          (cons (put (put pkg "grants" grants)
                                     "ceiling" (ceiling-fold (cdr grants) (mg (car grants) "caps"))) acc)))))
 
 ;; Rejects an override for a package the graph doesn't contain, since it's almost certainly a leftover.
-(def- check-overrides-used ((overrides (list any)) (names (list str))) -> bool
+(def- check-overrides-used ((overrides (list any)) (present any)) -> bool
   (cond ((null overrides) t)
-        ((core/str-in-p (ms (car overrides) "name") names) (check-overrides-used (cdr overrides) names))
+        ((has present (ms (car overrides) "name")) (check-overrides-used (cdr overrides) present))
         (t (error (cat "package '" (ms (car overrides) "name")
                        "': expected every root override to name a package in the graph, but this one isn't there; remove the leftover override")))))
+
+;; 3-color DFS over every edge from names (1 = active, 2 = done), rejecting any cycle in O(V+E) time.
+(def- dfs-edges ((names (list str)) (index any) (stack (list str)) (color any) (lock-p bool)) -> any
+  (if (null names) color
+    (let* ((the-name (car names)) (c (get-or color the-name 0)))
+      (cond
+        ((fx= c 1)
+         (let ((msg (cat "package '" the-name "': expected an acyclic "
+                         (if lock-p "locked " "dependency ") "graph, found the cycle "
+                         (core/chain-render (reverse (cons the-name stack))))))
+           (if lock-p (lock-mismatch msg)
+             (error (cat msg "; break the cycle in one of those manifests")))))
+        ((fx= c 2) (dfs-edges (cdr names) index stack color lock-p))
+        (t
+         (let* ((c1 (put color the-name 1))
+                (c2 (dfs-edges (mg (get index the-name) "deps") index (cons the-name stack) c1 lock-p))
+                (c3 (put c2 the-name 2)))
+           (dfs-edges (cdr names) index stack c3 lock-p)))))))
 
 ;; Resolves the whole graph from the root and runs the checks that need it complete.
 (def- resolve-graph ((ctx any) (root any) (old-lock any) (update-all bool) (update-name str)) -> (list any) (!io !fs-ro !fs !exec !try)
   (let* ((manifest (mg root "manifest"))
-         (work (put (put (put (put (map) "root-name" (ms manifest "name"))
+         (root-name (ms manifest "name"))
+         (direct (core/sort-by-key (mg manifest "deps") "name"))
+         (work (put (put (put (put (map) "root-name" root-name)
                               "overrides" (core/index-by (mg manifest "overrides") "name"))
                          "old" (if (null old-lock) (map) (core/index-by (mg old-lock "packages") "name")))
                     "update-all" update-all))
          (work2 (put work "update-name" update-name))
-         (state0 (put (put (put (put (put (map) "packages" (map)) "chosen" (map)) "edges" nil) "names" nil) "queue" nil))
-         (state (resolve-queue ctx work2
-                               (register-deps work2 state0 (ms manifest "name")
-                                              (core/sort-by-key (mg manifest "deps") "name")
-                                              (list (ms manifest "name")))))
+         (state0 (put (put (put (put (put (map) "packages" (map)) "chosen" (map)) "edges" nil) "names" nil)
+                      "queue" (q-empty)))
+         (state (resolve-queue ctx work2 (register-deps work2 state0 root-name direct (list root-name))))
          (names (s/sort-strings (mg state "names")))
-         (_o (check-overrides-used (mg manifest "overrides") names))
-         (packages (finalize-packages state names nil)))
+         (_o (check-overrides-used (mg manifest "overrides") (mg state "packages")))
+         (packages (finalize-packages state names (group-grants (mg state "edges") (map)) nil))
+         (_c (dfs-edges (record-keys direct "name" nil) (core/index-by packages "name") (list root-name) (map) nil)))
     (progn (check-graph ctx root packages) packages)))
 
 ;; A short commit or hash for reports.
@@ -1108,27 +1177,41 @@
 (def- field-change ((the-name str) (field str) (old-v str) (new-v str)) -> str
   (if (equal old-v new-v) "" (cat "  " field ": " old-v " -> " new-v "\n")))
 
+;; Renders sorted grant records for change detection and reporting.
+(def- grants-sig ((grants (list any)) (acc (list str))) -> str
+  (if (null grants) (string-join (reverse acc) " ")
+    (grants-sig (cdr grants)
+                (cons (cat "(" (ms (car grants) "consumer") " " (core/caps-render (mg (car grants) "caps")) ")") acc))))
+
 ;; Everything about a package that a reviewer would want in a graph difference, as one comparable string.
 (def- package-signature ((pkg any)) -> str
   (cat (ms pkg "version") "|" (ms pkg "commit") "|" (ms pkg "sha256") "|" (core/caps-render (mg pkg "caps"))
+       "|" (core/caps-render (mg pkg "ceiling")) "|" (grants-sig (core/sort-by-key (mg pkg "grants") "consumer") nil)
        "|" (ms pkg "license") "|" (ms pkg "namespace") "|" (ms pkg "lib") "|"
        (core/source-render (mg pkg "source")) "|" (str (mg pkg "override")) "|"
        (string-join (mg pkg "deps") ",")))
 
-;; The report for one package that changed, with a capability increase called out on its own line.
+;; The report for one package that changed, with capability and ceiling increases called out on their own lines.
 (def- changed-report ((old any) (new any)) -> str
-  (cat (ms new "name") " " (ms old "version") "@" (short-id old) " -> " (ms new "version") "@" (short-id new) "\n"
-       (if (core/caps-increase-p (mg old "caps") (mg new "caps"))
-         (cat "capability increase: " (ms new "name") " " (core/caps-render (mg old "caps"))
-              " -> " (core/caps-render (mg new "caps")) "\n")
-         "")
-       (field-change (ms new "name") "caps" (core/caps-render (mg old "caps")) (core/caps-render (mg new "caps")))
-       (field-change (ms new "name") "ceiling" (core/caps-render (mg old "ceiling")) (core/caps-render (mg new "ceiling")))
-       (field-change (ms new "name") "license" (ms old "license") (ms new "license"))
-       (field-change (ms new "name") "namespace" (ms old "namespace") (ms new "namespace"))
-       (field-change (ms new "name") "lib" (ms old "lib") (ms new "lib"))
-       (field-change (ms new "name") "source" (core/source-description (mg old "source")) (core/source-description (mg new "source")))
-       (field-change (ms new "name") "hash" (ms old "sha256") (ms new "sha256"))))
+  (let ((old-g (grants-sig (core/sort-by-key (mg old "grants") "consumer") nil))
+        (new-g (grants-sig (core/sort-by-key (mg new "grants") "consumer") nil)))
+    (cat (ms new "name") " " (ms old "version") "@" (short-id old) " -> " (ms new "version") "@" (short-id new) "\n"
+         (if (core/caps-increase-p (mg old "caps") (mg new "caps"))
+           (cat "capability increase: " (ms new "name") " " (core/caps-render (mg old "caps"))
+                " -> " (core/caps-render (mg new "caps")) "\n")
+           "")
+         (if (core/caps-increase-p (mg old "ceiling") (mg new "ceiling"))
+           (cat "ceiling increase: " (ms new "name") " " (core/caps-render (mg old "ceiling"))
+                " -> " (core/caps-render (mg new "ceiling")) "\n")
+           "")
+         (field-change (ms new "name") "caps" (core/caps-render (mg old "caps")) (core/caps-render (mg new "caps")))
+         (field-change (ms new "name") "ceiling" (core/caps-render (mg old "ceiling")) (core/caps-render (mg new "ceiling")))
+         (field-change (ms new "name") "grants" old-g new-g)
+         (field-change (ms new "name") "license" (ms old "license") (ms new "license"))
+         (field-change (ms new "name") "namespace" (ms old "namespace") (ms new "namespace"))
+         (field-change (ms new "name") "lib" (ms old "lib") (ms new "lib"))
+         (field-change (ms new "name") "source" (core/source-description (mg old "source")) (core/source-description (mg new "source")))
+         (field-change (ms new "name") "hash" (ms old "sha256") (ms new "sha256")))))
 
 ;; Unique sorted names from two package lists.
 (def- union-names-loop ((names (list str)) (seen any) (acc (list str))) -> (list str)
@@ -1284,22 +1367,9 @@
         (lock-mismatch (cat "package '" (ms pkg "name")
                             "': expected its recorded grants to match the dependency edges, but they disagree"))))))
 
-;; Walks locked edges from the root, rejecting cycles with their chain.
-(def- reach-loop ((names (list str)) (index any) (chain (list str)) (seen any)) -> any
-  (if (null names) seen
-    (let ((the-name (car names)))
-      (cond
-        ((core/str-in-p the-name chain)
-         (lock-mismatch (cat "package '" the-name "': expected an acyclic locked graph, found the cycle "
-                             (core/chain-render (append chain (list the-name))))))
-        ((has seen the-name) (reach-loop (cdr names) index chain seen))
-        (t (reach-loop (cdr names) index chain
-                       (reach-loop (mg (get index the-name) "deps") index
-                                   (append chain (list the-name)) (put seen the-name t))))))))
-
 ;; Checks reachability last: every locked package is reachable, and nothing reachable is missing.
 (def- check-reachability ((packages (list any)) (direct (list str)) (index any) (root-name str)) -> bool
-  (let ((seen (reach-loop direct index (list root-name) (map))))
+  (let ((seen (dfs-edges direct index (list root-name) (map) t)))
     (reachable-all packages seen)))
 
 ;; Every locked package must have been reached.
@@ -1376,7 +1446,7 @@
     (let* ((req (car deps)) (the-name (ms req "name")) (pkg (get index the-name))
            (g (grant-from (mg pkg "grants") consumer)))
       (cond
-        ((core/source-local-p (mg req "source"))
+        ((and (not (mg pkg "override")) (core/source-local-p (mg req "source")))
          (error (cat "package '" the-name "': expected local sources in the root manifest alone, but '" consumer
                      "' names " (core/source-description (mg req "source"))
                      "; a transitive dependency cannot name a directory on your disk, so use a root override if you need a local copy")))

@@ -2089,6 +2089,138 @@
             (ok-ck "a consumer can now depend on it" consumer)
             (err-ck "toolchain-rev with no revision" no-rev)))))
 
+;; Checks that ambient repository-local Git config in the project cannot redirect ls-remote.
+(def- t-git-local-config-ignored ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((good (git-pkg ctx (j dir "good") "thing-lib" "thinglib" "none" "" "v0.1.0"))
+         (evil (j dir "evil"))
+         (_e (progn (git-init ctx evil)
+                    (simple-pkg-v evil "thing-lib" "thinglib" "0.9.0" "none" "" "9")
+                    (git-commit ctx evil "redirect target")
+                    (git ctx evil (list "tag" "v0.1.0"))))
+         (proj (app-with-git ctx (j dir "app") "thing-lib" (file-url (at good 0))))
+         (_g (progn (git-init ctx proj)
+                    (wf (j proj ".git/config")
+                        (cat "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n"
+                             "[url \"file://" evil "\"]\n"
+                             "\tinsteadOf = file://" (at good 0) "\n"))))
+         (argv (list (c-run ctx) "--lib-dir" (c-lib ctx) "--cache-dir" (at ctx 6) (c-cli ctx)
+                     "lock" "--project" "." "--alien" (c-alien ctx) "--stdlib" (c-lib ctx)))
+         (env0 (list (cons "HOME" (j dir "empty-home"))
+                     (cons "ALIEN_BIN" (c-alien ctx))
+                     (cons "ALIEN_DEPS_CACHE" nil)
+                     (cons "ALIEN_DEPS_GIT_CONFIG" nil)))
+         (r1 (sh/exec-in-dir proj env0 argv ""))
+         (c1 (if (fx= (at r1 0) 0) (pkg-commit (lock-text proj) "thing-lib") ""))
+         (r2 (sh/exec-in-dir proj (append env0 (list (cons "ALIEN_DEPS_GIT_CONFIG" "user"))) argv ""))
+         (c2 (if (fx= (at r2 0) 0) (pkg-commit (lock-text proj) "thing-lib") "")))
+    (first-bad
+      (list (ok-ck "lock inside repo with hostile .git/config" r1)
+            (eq-ck "ls-remote ignored local insteadOf" c1 (at good 1))
+            (ok-ck "lock with ALIEN_DEPS_GIT_CONFIG=user inside hostile repo" r2)
+            (eq-ck "user mode still ignored local insteadOf" c2 (at good 1))))))
+
+;; Checks that lock rejects a cycle when both members are direct dependencies.
+(def- t-cycle-both-direct ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((_a (simple-pkg (j dir "a") "a-lib" "alib" "none"
+               (deps-clause (list (dpath "b-lib" "../b" "")))))
+         (_b (simple-pkg (j dir "b") "b-lib" "blib" "none"
+               (deps-clause (list (dpath "a-lib" "../a" "")))))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (cat (deps-clause (list (dpath "a-lib" "../a" "") (dpath "b-lib" "../b" "")))
+                        (overrides-clause (list (dpath "a-lib" "../a" "") (dpath "b-lib" "../b" "")))))))
+         (r (lock ctx proj)))
+    (first-bad
+      (list (err-has "lock rejects multi-direct cycle" r (list "cycle" "a-lib" "b-lib"))
+            (ck (not (sh/exists-p (j proj "alien.lock")))
+                "lock wrote alien.lock for a cyclic graph")))))
+
+;; Checks that locked commands accept a transitive local source when the root overrides it.
+(def- t-transitive-local-overridden ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((leaf-git (git-pkg ctx (j dir "leaf-git") "leaf-lib" "leaflib" "none" "" "v0.1.0"))
+         (_leaf (simple-pkg (j dir "leaf-real") "leaf-lib" "leaflib" "none" ""))
+         (_p1 (simple-pkg (j dir "parent-path") "parent-lib" "parentlib" "none"
+                (deps-clause (list (dpath "leaf-lib" "../leaf-missing" "")))))
+         (_p2 (simple-pkg (j dir "parent-file") "parent-lib" "parentlib" "none"
+                (deps-clause (list (dref "leaf-lib" (file-url (at leaf-git 0)) "v0.1.0" "")))))
+         (app1 (write-root (j dir "app-path")
+                 (root-manifest ctx "my-app"
+                   (cat (deps-clause (list (dpath "parent-lib" "../parent-path" "")))
+                        (overrides-clause (list (dpath "leaf-lib" "../leaf-real" "")))))))
+         (app2 (write-root (j dir "app-file")
+                 (root-manifest ctx "my-app"
+                   (cat (deps-clause (list (dpath "parent-lib" "../parent-file" "")))
+                        (overrides-clause (list (dpath "leaf-lib" "../leaf-real" ""))))))))
+    (first-bad
+      (list (ok-ck "lock overridden transitive path" (lock ctx app1))
+            (ok-ck "fetch overridden transitive path" (d ctx (list "fetch") app1 nil))
+            (ok-ck "verify overridden transitive path" (d ctx (list "verify") app1 nil))
+            (ok-ck "lib-dirs overridden transitive path" (d ctx (list "lib-dirs") app1 nil))
+            (ok-ck "lock overridden transitive file URL" (lock ctx app2))
+            (ok-ck "fetch overridden transitive file URL" (d ctx (list "fetch") app2 nil))
+            (ok-ck "verify overridden transitive file URL" (d ctx (list "verify") app2 nil))))))
+
+;; Checks that a grant-only widening or narrowing is reported in the graph diff.
+(def- t-grant-only-change-reported ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((_dep (simple-pkg (j dir "dep") "thing-lib" "thinglib" "none" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "thing-lib" "../dep" ""))))))
+         (r0 (lock ctx proj))
+         (_w1 (wf (j proj "alien.sexp")
+                  (root-manifest ctx "my-app"
+                    (deps-clause (list (dpath "thing-lib" "../dep" "fs-ro"))))))
+         (r1 (lock ctx proj))
+         (_w2 (wf (j proj "alien.sexp")
+                  (root-manifest ctx "my-app"
+                    (deps-clause (list (dpath "thing-lib" "../dep" "none"))))))
+         (r2 (lock ctx proj)))
+    (first-bad
+      (list (ok-ck "initial lock" r0)
+            (ok-ck "lock after widening grant" r1)
+            (has-all-ck "widening grant reported" (at r1 1)
+                        (list "thing-lib" "ceiling increase" "ceiling:" "grants:" "none" "fs-ro"))
+            (ok-ck "lock after narrowing grant" r2)
+            (has-all-ck "narrowing grant reported" (at r2 1)
+                        (list "thing-lib" "ceiling:" "grants:" "fs-ro" "none"))))))
+
+;; Checks that a symlink or non-directory parent of the root library path is rejected.
+(def- t-root-lib-parent-symlink ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((m (cat "(alien-package\n"
+                 "  (format 1)\n"
+                 "  (name my-app)\n"
+                 "  (namespace applib)\n"
+                 "  (version \"0.1.0\")\n"
+                 "  (license \"MIT\")\n"
+                 "  (license-files \"LICENSE\")\n"
+                 "  (lib \"wrap/lib\")\n"
+                 "  (caps none)\n"
+                 ")\n"))
+         (p1 (write-root (j dir "app-link") m))
+         (_real (wf (j p1 "real/lib/applib.aln") (mod-src "applib" "1")))
+         (_sym (symlink! "real" (j p1 "wrap")))
+         (p2 (write-root (j dir "app-file") m))
+         (_file (wf (j p2 "wrap") "not a directory\n"))
+         (r1 (lock ctx p1))
+         (r2 (lock ctx p2)))
+    (first-bad
+      (list (err-has "parent symlink rejected" r1 (list "wrap" "link"))
+            (err-has "parent non-directory rejected" r2 (list "wrap" "file"))))))
+
+;; Builds n distinct format-valid path dependency clauses in reverse accumulator order.
+(def- wide-deps-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse acc) "")
+    (wide-deps-loop (fx+ i 1) n
+                    (cons (dpath (cat "pkg-" (str i)) (cat "../missing-" (str i)) "") acc))))
+
+;; Checks that a wide manifest with 2000 distinct requirements reaches the missing-source error cleanly.
+(def- t-wide-manifest ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (cat "  (deps\n" (wide-deps-loop 0 2000 nil) "  )\n"))))
+         (r (lock ctx proj)))
+    (err-has "wide manifest reports missing first dependency" r (list "pkg-0" "missing-0"))))
+
 ;; ---------------------------------------------------------------------------
 ;; Registry, toolchain resolution, and the runner
 ;; ---------------------------------------------------------------------------
@@ -2159,6 +2291,12 @@
     "wrong-package-name"
     "missing-path-repo-ref-distinct"
     "git-config-and-env-scrubbed"
+    "git-local-config-ignored"
+    "cycle-both-direct"
+    "transitive-local-overridden"
+    "grant-only-change-reported"
+    "root-lib-parent-symlink-rejected"
+    "wide-manifest"
     "no-install-script-runs"
     "official-side-repository"))
 
@@ -2228,6 +2366,12 @@
       ((equal name "wrong-package-name") (t-wrong-package-name ctx dir))
       ((equal name "missing-path-repo-ref-distinct") (t-missing-distinct ctx dir))
       ((equal name "git-config-and-env-scrubbed") (t-git-config-scrubbed ctx dir))
+      ((equal name "git-local-config-ignored") (t-git-local-config-ignored ctx dir))
+      ((equal name "cycle-both-direct") (t-cycle-both-direct ctx dir))
+      ((equal name "transitive-local-overridden") (t-transitive-local-overridden ctx dir))
+      ((equal name "grant-only-change-reported") (t-grant-only-change-reported ctx dir))
+      ((equal name "root-lib-parent-symlink-rejected") (t-root-lib-parent-symlink ctx dir))
+      ((equal name "wide-manifest") (t-wide-manifest ctx dir))
       ((equal name "no-install-script-runs") (t-no-install-script ctx dir))
       ((equal name "official-side-repository") (t-official-side-repo ctx dir))
       (t (cat "no such test: " name))))
@@ -2410,4 +2554,3 @@
                 (progn (print (cat "temporary directory kept: " (c-base ctx)))
                        (if (fx> failed 0) 1 0)))
                (t (progn (rm-tree (c-base ctx)) 0))))))))))
-

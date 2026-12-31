@@ -1271,11 +1271,17 @@
 (def- lock-mismatch ((msg str)) -> any
   (error (cat msg "; run alien-deps lock and review the lockfile change")))
 
-;; The grant one consumer gave a package, or nil when that consumer has no edge to it.
-(def- grant-from ((grants (list any)) (consumer str)) -> any
-  (cond ((null grants) nil)
-        ((equal (ms (car grants) "consumer") consumer) (car grants))
-        (t (grant-from (cdr grants) consumer))))
+;; Indexes every locked package's grant records by consumer name in one pass.
+(def- index-package-grants ((packages (list any)) (m any)) -> any
+  (if (null packages) m
+    (let ((pkg (car packages)))
+      (index-package-grants (cdr packages)
+                            (put m (ms pkg "name") (core/index-by (mg pkg "grants") "consumer"))))))
+
+;; Looks up the grant consumer gave pkg-name using the prebuilt grants index in O(1).
+(def- grant-lookup ((grants-idx any) (pkg-name str) (consumer str)) -> any
+  (let ((gmap (get-or grants-idx pkg-name nil)))
+    (if (null gmap) nil (get-or gmap consumer nil))))
 
 ;; Checks the root fields and toolchain, which come first in the defined consistency order.
 (def- check-locked-root ((root any) (lock any)) -> bool
@@ -1296,7 +1302,7 @@
       (t t))))
 
 ;; Checks each direct requirement against its locked source, override marker, and root grant.
-(def- check-locked-direct ((deps (list any)) (index any) (overrides any) (root-name str)) -> bool
+(def- check-locked-direct ((deps (list any)) (index any) (grants-idx any) (overrides any) (root-name str)) -> bool
   (if (null deps) t
     (let* ((req (car deps)) (the-name (ms req "name")) (pkg (get-or index the-name nil))
            (override (get-or overrides the-name nil)))
@@ -1309,11 +1315,11 @@
                              (core/source-description (mg pkg "source")) " to match the root manifest, but the requirement moved")))
         ((not (equal (if (mg pkg "override") t nil) (if (null override) nil t)))
          (lock-mismatch (cat "package '" the-name "': expected the override marker to match the root manifest, but it disagrees")))
-        ((let ((g (grant-from (mg pkg "grants") root-name)))
+        ((let ((g (grant-lookup grants-idx the-name root-name)))
            (or (null g) (not (core/caps-equal-p (mg g "caps") (mg req "max-caps")))))
          (lock-mismatch (cat "package '" the-name "': expected the locked grant from the root to match (max-caps "
                              (core/caps-render (mg req "max-caps")) "), but it disagrees")))
-        (t (check-locked-direct (cdr deps) index overrides root-name))))))
+        (t (check-locked-direct (cdr deps) index grants-idx overrides root-name))))))
 
 ;; Checks overrides in both directions, so a leftover or a dropped override can't pass quietly.
 (def- check-locked-overrides ((overrides (list any)) (index any)) -> bool
@@ -1328,16 +1334,16 @@
         (t (check-locked-overrides (cdr overrides) index))))))
 
 ;; Checks that locked override markers and root grants all have a manifest reason to exist.
-(def- check-locked-markers ((packages (list any)) (overrides any) (direct-set any) (root-name str)) -> bool
+(def- check-locked-markers ((packages (list any)) (grants-idx any) (overrides any) (direct-set any) (root-name str)) -> bool
   (if (null packages) t
     (let ((pkg (car packages)))
       (cond
         ((and (mg pkg "override") (null (get-or overrides (ms pkg "name") nil)))
          (lock-mismatch (cat "package '" (ms pkg "name") "': expected a root override behind the locked marker, found none")))
-        ((and (not (null (grant-from (mg pkg "grants") root-name)))
+        ((and (not (null (grant-lookup grants-idx (ms pkg "name") root-name)))
               (not (has direct-set (ms pkg "name"))))
          (lock-mismatch (cat "package '" (ms pkg "name") "': expected a direct dependency behind the root grant, found none")))
-        (t (check-locked-markers (cdr packages) overrides direct-set root-name))))))
+        (t (check-locked-markers (cdr packages) grants-idx overrides direct-set root-name))))))
 
 ;; Adds one consumer to the expected-consumer map for a dependency.
 (def- expect-edge ((m any) (the-name str) (consumer str)) -> any
@@ -1393,14 +1399,15 @@
          (manifest (mg root "manifest"))
          (packages (mg lock "packages"))
          (index (core/index-by packages "name"))
+         (grants-idx (index-package-grants packages (map)))
          (overrides (core/index-by (mg manifest "overrides") "name"))
          (direct (record-keys (mg manifest "deps") "name" nil))
-         (_d (check-locked-direct (mg manifest "deps") index overrides (ms manifest "name")))
+         (_d (check-locked-direct (mg manifest "deps") index grants-idx overrides (ms manifest "name")))
          (_o (check-locked-overrides (mg manifest "overrides") index))
-         (_m (check-locked-markers packages overrides (core/index-by (mg manifest "deps") "name") (ms manifest "name")))
+         (_m (check-locked-markers packages grants-idx overrides (core/index-by (mg manifest "deps") "name") (ms manifest "name")))
          (_g (check-locked-grants packages (expected-edges packages direct index (ms manifest "name") (map))))
          (_reach (check-reachability packages direct index (ms manifest "name"))))
-    (put (put (put (map) "root" root) "lock" lock) "packages" packages)))
+    (put (put (put (put (map) "root" root) "lock" lock) "packages" packages) "grants-idx" grants-idx)))
 
 ;; Materializes one locked package exactly as the lockfile says. A verified cache hit always wins, corruption
 ;; stops a locked run, and a miss has to reproduce the locked hash or fail.
@@ -1447,10 +1454,10 @@
 
 ;; Cross-checks one package manifest's requirements against the locked sources and grants. Its own toolchain
 ;; and overrides stay ignored while it's a dependency, since the root governs the graph.
-(def- check-manifest-edges ((deps (list any)) (consumer str) (index any)) -> bool
+(def- check-manifest-edges ((deps (list any)) (consumer str) (index any) (grants-idx any)) -> bool
   (if (null deps) t
     (let* ((req (car deps)) (the-name (ms req "name")) (pkg (get index the-name))
-           (g (grant-from (mg pkg "grants") consumer)))
+           (g (grant-lookup grants-idx the-name consumer)))
       (cond
         ((and (not (mg pkg "override")) (core/source-local-p (mg req "source")))
          (error (cat "package '" the-name "': expected local sources in the root manifest alone, but '" consumer
@@ -1463,13 +1470,13 @@
         ((or (null g) (not (core/caps-equal-p (mg g "caps") (mg req "max-caps"))))
          (lock-mismatch (cat "package '" the-name "': expected the locked grant from '" consumer
                              "' to match its manifest, but it disagrees")))
-        (t (check-manifest-edges (cdr deps) consumer index))))))
+        (t (check-manifest-edges (cdr deps) consumer index grants-idx))))))
 
 ;; Runs the manifest edge check for every package.
-(def- check-all-manifest-edges ((packages (list any)) (index any)) -> bool
+(def- check-all-manifest-edges ((packages (list any)) (index any) (grants-idx any)) -> bool
   (if (null packages) t
-    (progn (check-manifest-edges (mg (mg (car packages) "manifest") "deps") (ms (car packages) "name") index)
-           (check-all-manifest-edges (cdr packages) index))))
+    (progn (check-manifest-edges (mg (mg (car packages) "manifest") "deps") (ms (car packages) "name") index grants-idx)
+           (check-all-manifest-edges (cdr packages) index grants-idx))))
 
 ;; Loads every locked tree, verifying the cache before use and fetching first when fetch-p allows it.
 (def- load-cached-loop ((ctx any) (packages (list any)) (fetch-p bool) (acc (list any))) -> (list any) (!io !fs-ro !fs !exec !try)
@@ -1482,7 +1489,7 @@
   (progn (ensure-cache ctx)
          (let* ((locked (load-locked ctx))
                 (packages (load-cached-loop ctx (mg locked "packages") fetch-p nil))
-                (_e (check-all-manifest-edges packages (core/index-by packages "name"))))
+                (_e (check-all-manifest-edges packages (core/index-by packages "name") (mg locked "grants-idx"))))
            (progn (check-graph ctx (mg locked "root") packages)
                   (put locked "packages" packages)))))
 

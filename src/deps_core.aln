@@ -693,13 +693,13 @@
       (mget (parse-requirement label fake t) "source")))
 
   ;; Reads grant entries like (my-app io fs-ro), rejecting a consumer that appears twice.
-  (def- grants-loop ((label str) (a (list any)) (seen (list str)) (acc (list any))) -> (list any)
+  (def- grants-loop ((label str) (a (list any)) (seen any) (acc (list any))) -> (list any)
     (if (null a) (reverse acc)
       (let ((consumer (check-name label (x/form-head (car a)))))
         (cond
-          ((str-in-p consumer seen)
+          ((has seen consumer)
            (fail label (cat "expected one grant from '" consumer "', found two; run alien-deps lock to regenerate the lockfile")))
-          (t (grants-loop label (cdr a) (cons consumer seen)
+          (t (grants-loop label (cdr a) (put seen consumer t)
                           (cons (put (put (map) "consumer" consumer)
                                      "caps" (parse-caps label "grants" (args (car a)))) acc)))))))
 
@@ -708,12 +708,13 @@
     (if (null grants) acc (ceiling-of (cdr grants) (caps-intersection acc (mget (car grants) "caps")))))
 
   ;; Reads dependency names from a lockfile (deps ...) clause.
-  (def- lock-deps-loop ((label str) (a (list any)) (acc (list str))) -> (list str)
+  (def- lock-deps-loop ((label str) (a (list any)) (seen any) (acc (list str))) -> (list str)
     (cond
       ((null a) (reverse acc))
       ((not (x/sym-p (car a))) (fail label "expected dependency names inside (deps ...); run alien-deps lock to regenerate the lockfile"))
-      ((str-in-p (x/sym-name (car a)) acc) (fail label "expected each locked dependency once; run alien-deps lock"))
-      (t (lock-deps-loop label (cdr a) (cons (check-name label (x/sym-name (car a))) acc)))))
+      ((has seen (x/sym-name (car a))) (fail label "expected each locked dependency once; run alien-deps lock"))
+      (t (lock-deps-loop label (cdr a) (put seen (x/sym-name (car a)) t)
+                         (cons (check-name label (x/sym-name (car a))) acc)))))
 
   ;; Parses one locked package and checks its own consistency: source shape, hash spelling, and a ceiling that
   ;; really is the intersection of the recorded grants.
@@ -726,7 +727,7 @@
            (src (parse-lock-source l2 (required label m "source")))
            (commit (if (has m "commit") (one-text l2 (get m "commit") "commit") ""))
            (sha (one-text l2 (required label m "sha256") "sha256"))
-           (grants (sort-by-key (grants-loop l2 (args (required label m "grants")) nil nil) "consumer"))
+           (grants (sort-by-key (grants-loop l2 (args (required label m "grants")) (map) nil) "consumer"))
            (caps (parse-caps l2 "caps" (args (required label m "caps"))))
            (ceiling (parse-caps l2 "ceiling" (args (required label m "ceiling")))))
       (cond
@@ -762,7 +763,7 @@
            "caps" caps)
            "ceiling" ceiling)
            "grants" grants)
-           "deps" (s/sort-strings (lock-deps-loop l2 (args (required label m "deps")) nil)))))))
+           "deps" (s/sort-strings (lock-deps-loop l2 (args (required label m "deps")) (map) nil)))))))
 
   ;; Collects lockfile clauses, allowing many packages but only one of each other clause.
   (def- lock-clauses ((label str) (clauses (list any)) (m any) (pkgs (list any))) -> any

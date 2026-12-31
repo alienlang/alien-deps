@@ -2357,6 +2357,79 @@
             (cat "locked validation scaled quadratically: 500=" (str (fx/ m500 1000000))
                  "ms 4000=" (str (fx/ m4000 1000000)) "ms (limit < 13x)"))))))
 
+;; Builds n packages that each depend on one shared package for fan-in validation tests.
+(def- make-fanin-pkgs ((base str) (i i64) (n i64)) -> bool (!io !fs-ro !fs !exec !try)
+  (if (fx>= i n) t
+    (let* ((name (cat "f" (str i)))
+           (ns (cat "fns" (str i)))
+           (pd (j base name)))
+      (progn (sh/mkdir-p (j pd "lib"))
+             (wf (j pd "alien.sexp")
+                 (cat "(alien-package (format 1) (name " name ") (namespace " ns
+                      ") (version \"0.1.0\") (license \"MIT\") (lib \"lib\") (caps none)"
+                      " (deps (shared (path \"../shared\"))))\n"))
+             (wf (j pd (cat "lib/" ns ".aln"))
+                 (cat "(module " ns " (export v) (def v () -> i64 " (str i) "))\n"))
+             (make-fanin-pkgs base (fx+ i 1) n)))))
+
+;; Builds n direct deps (or overrides) pointing into ../<prefix>/ for high-degree tests.
+(def- hd-clauses ((prefix str) (dir-name str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse acc) "")
+    (let ((name (cat prefix (str i))))
+      (hd-clauses prefix dir-name (fx+ i 1) n
+                  (cons (dpath name (cat "../" dir-name "/" name) "") acc)))))
+
+;; Checks high-degree fan-in and fan-out locked validation, plus duplicate grant and dep rejections.
+(def- t-high-degree-locked-graph ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((fi-dir (j dir "fi-pkgs"))
+         (_sh (simple-pkg (j fi-dir "shared") "shared" "sharedns" "none" ""))
+         (_fp (make-fanin-pkgs fi-dir 0 1000))
+         (fi-app (write-root (j dir "fi-app")
+                   (root-manifest ctx "my-app"
+                     (cat "  (deps\n" (hd-clauses "f" "fi-pkgs" 0 1000 nil) "  )\n"
+                          (overrides-clause (list (dpath "shared" "../fi-pkgs/shared" "")))))))
+         (fi-lock (d ctx (list "lock" "--offline") fi-app nil))
+         (fi-caps (d ctx (list "caps" "--offline") fi-app nil))
+         (fi-ver (d ctx (list "verify" "--offline") fi-app nil))
+         (fo-dir (j dir "fo-pkgs"))
+         (_lp (make-flat-pkgs-loop fo-dir 0 1000))
+         (_hub (simple-pkg (j fo-dir "hub") "hub" "hubns" "none"
+                 (cat "  (deps\n" (hd-clauses "p" "fo-pkgs" 0 1000 nil) "  )\n")))
+         (fo-app (write-root (j dir "fo-app")
+                   (root-manifest ctx "my-app"
+                     (cat (deps-clause (list (dpath "hub" "../fo-pkgs/hub" "")))
+                          "  (overrides\n" (hd-clauses "p" "fo-pkgs" 0 1000 nil) "  )\n"))))
+         (fo-lock (d ctx (list "lock" "--offline") fo-app nil))
+         (fo-caps (d ctx (list "caps" "--offline") fo-app nil))
+         (fo-ver (d ctx (list "verify" "--offline") fo-app nil))
+         (dup-g (write-root (j dir "dup-grant")
+                  (root-manifest ctx "my-app" (deps-clause (list (dpath "shared" "../fi-pkgs/shared" ""))))))
+         (_dg (wf (j dup-g "alien.lock")
+                  (cat "(alien-lock\n  (format 1)\n  (root (name my-app) (caps io))\n"
+                       "  (toolchain (version " (qs (c-version ctx)) "))\n"
+                       "  (package (name shared) (version \"0.1.0\") (namespace sharedns) (lib \"lib\")"
+                       " (license \"MIT\") (source (path \"../fi-pkgs/shared\")) (sha256 " (qs (s/repeat "a" 64)) ")"
+                       " (caps none) (ceiling none) (grants (my-app none) (my-app none)) (deps))\n)\n")))
+         (dup-d (write-root (j dir "dup-dep")
+                  (root-manifest ctx "my-app" (deps-clause (list (dpath "shared" "../fi-pkgs/shared" ""))))))
+         (_dd (wf (j dup-d "alien.lock")
+                  (cat "(alien-lock\n  (format 1)\n  (root (name my-app) (caps io))\n"
+                       "  (toolchain (version " (qs (c-version ctx)) "))\n"
+                       "  (package (name shared) (version \"0.1.0\") (namespace sharedns) (lib \"lib\")"
+                       " (license \"MIT\") (source (path \"../fi-pkgs/shared\")) (sha256 " (qs (s/repeat "a" 64)) ")"
+                       " (caps none) (ceiling none) (grants (my-app none)) (deps a-lib a-lib))\n)\n")))
+         (r-dg (d ctx (list "caps" "--offline") dup-g nil))
+         (r-dd (d ctx (list "caps" "--offline") dup-d nil)))
+    (first-bad
+      (list (ok-ck "fan-in lock" fi-lock)
+            (ok-ck "fan-in caps" fi-caps)
+            (ok-ck "fan-in verify" fi-ver)
+            (ok-ck "fan-out lock" fo-lock)
+            (ok-ck "fan-out caps" fo-caps)
+            (ok-ck "fan-out verify" fo-ver)
+            (err-has "duplicate grant rejected" r-dg (list "one grant" "my-app"))
+            (err-has "duplicate locked dep rejected" r-dd (list "once"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Registry, toolchain resolution, and the runner
 ;; ---------------------------------------------------------------------------
@@ -2435,6 +2508,7 @@
     "wide-manifest"
     "unreadable-lock-refused"
     "locked-validation-scales"
+    "high-degree-locked-graph"
     "no-install-script-runs"
     "official-side-repository"))
 
@@ -2512,6 +2586,7 @@
       ((equal name "wide-manifest") (t-wide-manifest ctx dir))
       ((equal name "unreadable-lock-refused") (t-unreadable-lock-refused ctx dir))
       ((equal name "locked-validation-scales") (t-locked-validation-scales ctx dir))
+      ((equal name "high-degree-locked-graph") (t-high-degree-locked-graph ctx dir))
       ((equal name "no-install-script-runs") (t-no-install-script ctx dir))
       ((equal name "official-side-repository") (t-official-side-repo ctx dir))
       (t (cat "no such test: " name))))

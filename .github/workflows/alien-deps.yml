@@ -1,0 +1,245 @@
+# Reusable CI for alien-deps consumers. See docs/ci.md before using it,
+# including what has not run on GitHub yet.
+#
+# The job solves the bootstrap problem in the open. It builds alien-deps
+# with the toolchain that the pinned alien-deps commit itself pins in
+# ALIEN_REV, asks that binary which Alien revision the consumer manifest
+# pins, and builds the consumer toolchain only when the two revisions
+# differ. Dependencies then come from the committed alien.lock and
+# nowhere else: a verified cache entry wins, a miss fetches the exact
+# locked commit, and offline mode turns a miss into an error instead.
+
+name: alien-deps
+
+on:
+  workflow_call:
+    inputs:
+      alien-deps-rev:
+        description: >-
+          Exact 40-hex alienlang/alien-deps commit to build the tool from.
+          Pass the same commit the caller pins this workflow to.
+        required: true
+        type: string
+      build-command:
+        description: >-
+          Shell command that builds and tests the consumer. It runs in the
+          project directory with ALIEN_DIR, ALIEN_BIN, and
+          ALIEN_DEPS_CACHE set, and alien-deps on PATH.
+        required: true
+        type: string
+      project-dir:
+        description: Project directory holding alien.sexp, relative to the repository root.
+        required: false
+        default: "."
+        type: string
+      cache-dir:
+        description: >-
+          Dependency cache directory, relative to the repository root or
+          absolute on a runner whose cache persists.
+        required: false
+        default: ".alien-deps/cache"
+        type: string
+      offline:
+        description: >-
+          Forbid dependency fetching. Every locked package must already be
+          in the cache or in a local path inside the checkout.
+        required: false
+        default: false
+        type: boolean
+      run-check:
+        description: Run alien-deps check before the build command.
+        required: false
+        default: true
+        type: boolean
+      fetch-depth:
+        description: History depth for the consumer checkout.
+        required: false
+        default: 1
+        type: number
+      timeout-minutes:
+        description: Job timeout. Two toolchain builds can need the higher default.
+        required: false
+        default: 60
+        type: number
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Fetch locked dependencies and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Checkout consumer repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: ${{ inputs.fetch-depth }}
+          persist-credentials: false
+
+      - name: Validate inputs and resolve paths
+        id: paths
+        env:
+          ALIEN_DEPS_REV: ${{ inputs.alien-deps-rev }}
+          BUILD_COMMAND: ${{ inputs.build-command }}
+          PROJECT_DIR: ${{ inputs.project-dir }}
+          CACHE_DIR: ${{ inputs.cache-dir }}
+        run: |
+          case "$ALIEN_DEPS_REV" in
+            *[!0-9a-f]*|"")
+              echo "alien-deps-rev must be a lowercase 40-hex commit SHA: $ALIEN_DEPS_REV" >&2
+              exit 1 ;;
+          esac
+          if [ "${#ALIEN_DEPS_REV}" -ne 40 ]; then
+            echo "alien-deps-rev must be a lowercase 40-hex commit SHA: $ALIEN_DEPS_REV" >&2
+            exit 1
+          fi
+          case "$PROJECT_DIR" in
+            ""|/*|..|../*|*/..|*/../*)
+              echo "project-dir must stay inside the repository: $PROJECT_DIR" >&2
+              exit 1 ;;
+          esac
+          if [ -z "$CACHE_DIR" ]; then
+            echo "cache-dir must not be empty" >&2
+            exit 1
+          fi
+          if [ -z "$(printf %s "$BUILD_COMMAND" | tr -d ' \t\r\n')" ]; then
+            echo "build-command must not be empty" >&2
+            exit 1
+          fi
+          if [ ! -f "$PROJECT_DIR/alien.sexp" ] || [ ! -f "$PROJECT_DIR/alien.lock" ]; then
+            echo "Expected alien.sexp and a committed alien.lock in $PROJECT_DIR" >&2
+            echo "Run alien-deps lock locally, review the graph, and commit the lockfile." >&2
+            exit 1
+          fi
+          echo "project-dir=$PWD/$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          case "$CACHE_DIR" in
+            /*) echo "cache-dir=$CACHE_DIR" >> "$GITHUB_OUTPUT" ;;
+            *) echo "cache-dir=$PWD/$CACHE_DIR" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Checkout alienlang/alien-deps at the pinned commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien-deps
+          ref: ${{ inputs.alien-deps-rev }}
+          path: .alien-deps-ci/alien-deps
+          persist-credentials: false
+
+      - name: Read the bootstrap ALIEN_REV that alien-deps pins
+        id: bootstrap-rev
+        run: |
+          REV="$(tr -d ' \t\r\n' < .alien-deps-ci/alien-deps/ALIEN_REV | tr '[:upper:]' '[:lower:]')"
+          case "$REV" in
+            *[!0-9a-f]*|"") echo "Invalid ALIEN_REV: $REV" >&2; exit 1 ;;
+          esac
+          if [ "${#REV}" -ne 40 ]; then
+            echo "ALIEN_REV must be a 40-hex commit SHA: $REV" >&2
+            exit 1
+          fi
+          echo "sha=$REV" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout alienlang/alien at the bootstrap revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ steps.bootstrap-rev.outputs.sha }}
+          path: .alien-deps-ci/bootstrap-alien
+          persist-credentials: false
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential git coreutils
+
+      - name: Build the bootstrap Alien toolchain
+        working-directory: .alien-deps-ci/bootstrap-alien
+        run: |
+          make bootstrap
+          NO_RENDER=1 make -j4 build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test
+
+      - name: Build and install alien-deps
+        run: |
+          make -C .alien-deps-ci/alien-deps \
+            ALIEN_DIR="$PWD/.alien-deps-ci/bootstrap-alien" \
+            PREFIX="$PWD/.alien-deps-ci/prefix" install
+          echo "$PWD/.alien-deps-ci/prefix/bin" >> "$GITHUB_PATH"
+          "$PWD/.alien-deps-ci/prefix/bin/alien-deps" version
+
+      - name: Read the toolchain revision the consumer manifest pins
+        id: toolchain
+        env:
+          PROJECT_DIR: ${{ steps.paths.outputs.project-dir }}
+          BOOTSTRAP_REV: ${{ steps.bootstrap-rev.outputs.sha }}
+        run: |
+          REV="$(alien-deps toolchain-rev --project "$PROJECT_DIR")"
+          case "$REV" in
+            *[!0-9a-f]*|"") echo "Invalid toolchain revision: $REV" >&2; exit 1 ;;
+          esac
+          if [ "${#REV}" -ne 40 ]; then
+            echo "The toolchain revision must be a 40-hex commit SHA: $REV" >&2
+            exit 1
+          fi
+          echo "sha=$REV" >> "$GITHUB_OUTPUT"
+          if [ "$REV" = "$BOOTSTRAP_REV" ]; then
+            echo "same=true" >> "$GITHUB_OUTPUT"
+            echo "alien-dir=$PWD/.alien-deps-ci/bootstrap-alien" >> "$GITHUB_OUTPUT"
+          else
+            echo "same=false" >> "$GITHUB_OUTPUT"
+            echo "alien-dir=$PWD/.alien-deps-ci/alien" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout alienlang/alien at the consumer toolchain revision
+        if: steps.toolchain.outputs.same != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ steps.toolchain.outputs.sha }}
+          path: .alien-deps-ci/alien
+          persist-credentials: false
+
+      - name: Build the consumer Alien toolchain
+        if: steps.toolchain.outputs.same != 'true'
+        working-directory: .alien-deps-ci/alien
+        run: |
+          make bootstrap
+          NO_RENDER=1 make -j4 build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test
+
+      - name: Fetch exactly what alien.lock says
+        env:
+          PROJECT_DIR: ${{ steps.paths.outputs.project-dir }}
+          CACHE_DIR: ${{ steps.paths.outputs.cache-dir }}
+          ALIEN_DIR: ${{ steps.toolchain.outputs.alien-dir }}
+          OFFLINE: ${{ inputs.offline }}
+        run: |
+          args=(fetch --locked --project "$PROJECT_DIR" --cache "$CACHE_DIR"
+                --alien "$ALIEN_DIR/build/alien" --stdlib "$ALIEN_DIR/lib")
+          if [ "$OFFLINE" = "true" ]; then
+            args+=(--offline)
+          fi
+          alien-deps "${args[@]}"
+          alien-deps verify --project "$PROJECT_DIR" --cache "$CACHE_DIR" \
+            --alien "$ALIEN_DIR/build/alien" --stdlib "$ALIEN_DIR/lib"
+
+      # Checking is compilation, and compilation runs dependency macros in
+      # the compiler sandbox. docs/design.md explains what a clean check
+      # can and cannot tell you.
+      - name: Check each module with exactly its declared capabilities
+        if: ${{ inputs.run-check }}
+        env:
+          PROJECT_DIR: ${{ steps.paths.outputs.project-dir }}
+          CACHE_DIR: ${{ steps.paths.outputs.cache-dir }}
+          ALIEN_DIR: ${{ steps.toolchain.outputs.alien-dir }}
+        run: |
+          alien-deps check --project "$PROJECT_DIR" --cache "$CACHE_DIR" \
+            --alien "$ALIEN_DIR/build/alien" --stdlib "$ALIEN_DIR/lib"
+
+      - name: Build and test the consumer
+        working-directory: ${{ inputs.project-dir }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+          ALIEN_DIR: ${{ steps.toolchain.outputs.alien-dir }}
+          ALIEN_BIN: ${{ steps.toolchain.outputs.alien-dir }}/build/alien
+          ALIEN_DEPS_CACHE: ${{ steps.paths.outputs.cache-dir }}
+          PROJECT_DIR: ${{ steps.paths.outputs.project-dir }}
+        run: bash -euo pipefail -c "$BUILD_COMMAND"

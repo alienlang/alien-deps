@@ -1,0 +1,191 @@
+;;; src/deps_sexp.aln -- Strict pure parser for the alien-deps data format.
+;;; Manifests, lockfiles, and cache indexes are data, never code. This parser accepts only lists, symbols,
+;;; printable-ASCII strings, non-negative integers, and semicolon comments, and it enforces the format limits
+;;; before any schema code looks at the result. Atoms come back tagged as #("sym" name), #("str" value), or
+;;; #("int" value); a list is a plain Alien list. Every rejection raises an error naming the file and the byte.
+(module deps_sexp
+  (export parse-sexp sym-p text-p int-p sym-name text-value int-value form-head quote-string)
+  (import str :as s)
+
+  ;; Raises a parse error for label at byte pos. The label carries the package context the caller knows.
+  (def- fail ((label str) (pos i64) (msg str)) -> any
+    (error (cat label ": " msg " at byte " (str pos) "; fix the file and run the command again")))
+
+  ;; True when byte b is format whitespace. Space, tab, LF, and CR only; other controls are errors, not spacing.
+  (def- ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; True when byte b is an ASCII digit.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True when byte b ends a symbol token: whitespace, a parenthesis, a quote, or a comment start.
+  (def- delim-p ((b i64)) -> bool
+    (or (ws-p b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59)))
+
+  ;; Skips one comment, from the semicolon at pos through the next line feed or the end of the input.
+  (def- skip-comment ((txt str) (pos i64) (n i64)) -> i64
+    (let ((nl (bytes-find-byte-in txt pos n 10)))
+      (if (fx< nl 0) n (fx+ nl 1))))
+
+  ;; Skips whitespace and comments starting at pos, returning the first byte that carries data.
+  (def- skip-space ((txt str) (pos i64) (n i64)) -> i64
+    (cond
+      ((fx>= pos n) n)
+      ((ws-p (at txt pos)) (skip-space txt (fx+ pos 1) n))
+      ((fx= (at txt pos) 59) (skip-space txt (skip-comment txt pos n) n))
+      (t pos)))
+
+  ;; Charges one atom against the 100,000-atom format limit and returns the new count.
+  (def- charge-atom ((label str) (pos i64) (atoms i64)) -> i64
+    (if (fx>= atoms 100000)
+      (fail label pos "expected at most 100000 atoms in one file, found more")
+      (fx+ atoms 1)))
+
+  ;; Decodes the byte after a backslash. Only quote, backslash, n, and t escapes exist in format 1.
+  (def- escape-byte ((label str) (pos i64) (b i64)) -> str
+    (cond
+      ((fx= b 34) "\"")
+      ((fx= b 92) "\\")
+      ((fx= b 110) "\n")
+      ((fx= b 116) "\t")
+      (t (fail label pos "expected one of the escapes \\\", \\\\, \\n, or \\t, found another escape"))))
+
+  ;; Scans a run of ordinary string bytes from pos, stopping at a quote, a backslash, or an invalid byte.
+  (def- string-run-end ((label str) (txt str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n)
+      (fail label pos "expected a closing quote, found the end of the file")
+      (let ((b (at txt pos)))
+        (cond
+          ((or (fx= b 34) (fx= b 92)) pos)
+          ((and (fx>= b 32) (fx<= b 126)) (string-run-end label txt (fx+ pos 1) n))
+          (t (fail label pos "expected printable ASCII in a string, found a control or non-ASCII byte"))))))
+
+  ;; Parses string body chunks from pos until the closing quote, returning #(value next-pos).
+  (def- parse-string-body ((label str) (txt str) (pos i64) (n i64) (chunks (list str))) -> any
+    (let* ((end (string-run-end label txt pos n))
+           (with-run (if (fx> end pos) (cons (sub txt pos end) chunks) chunks)))
+      (cond
+        ((fx>= end n) (fail label end "expected a closing quote, found the end of the file"))
+        ((fx= (at txt end) 34) (vec (bytes-concat (reverse with-run)) (fx+ end 1)))
+        ((fx>= (fx+ end 1) n) (fail label end "expected an escape after the backslash, found the end of the file"))
+        (t (parse-string-body label txt (fx+ end 2) n
+                              (cons (escape-byte label end (at txt (fx+ end 1))) with-run))))))
+
+  ;; True when every byte of tok is a digit.
+  (def- all-digits-p ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((digit-p (at tok i)) (all-digits-p tok (fx+ i 1) n))
+      (t nil)))
+
+  ;; Scans a symbol or integer token from pos, rejecting control and non-ASCII bytes inside it.
+  (def- token-end ((label str) (txt str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n)
+      n
+      (let ((b (at txt pos)))
+        (cond
+          ((delim-p b) pos)
+          ((and (fx>= b 33) (fx<= b 126)) (token-end label txt (fx+ pos 1) n))
+          (t (fail label pos "expected printable ASCII without quotes, parentheses, or semicolons in a symbol"))))))
+
+  ;; Classifies one token as a non-negative integer or a symbol. A token that starts with a digit must be all
+  ;; digits, so 1abc is an error rather than a symbol somebody could smuggle past a numeric field.
+  (def- token-atom ((label str) (pos i64) (tok str)) -> any
+    (cond
+      ((fx= (len tok) 0) (fail label pos "expected a value, found a delimiter"))
+      ((digit-p (at tok 0))
+       (cond
+         ((not (all-digits-p tok 0 (len tok)))
+          (fail label pos "expected a non-negative integer or a symbol that does not start with a digit"))
+         ((fx> (len tok) 15) (fail label pos "expected an integer of at most 15 digits, found a longer one"))
+         (t (vec "int" (int tok)))))
+      ((or (equal tok ".") (s/starts-with tok "#"))
+       (fail label pos "expected a plain symbol, found reader syntax that format 1 does not have"))
+      (t (vec "sym" tok))))
+
+  ;; Parses the items of one list until its closing parenthesis, returning #(items next-pos atoms).
+  (def- parse-items ((label str) (txt str) (pos i64) (n i64) (depth i64) (atoms i64) (acc (list any))) -> any
+    (let ((p (skip-space txt pos n)))
+      (cond
+        ((fx>= p n) (fail label p "expected a closing parenthesis, found the end of the file"))
+        ((fx= (at txt p) 41) (vec (reverse acc) (fx+ p 1) atoms))
+        (t
+         (let ((r (parse-value label txt p n depth atoms)))
+           (parse-items label txt (at r 1) n depth (at r 2) (cons (at r 0) acc)))))))
+
+  ;; Parses one value at pos, returning #(value next-pos atoms). Lists nest at most 32 levels deep.
+  (def- parse-value ((label str) (txt str) (pos i64) (n i64) (depth i64) (atoms i64)) -> any
+    (let ((p (skip-space txt pos n)))
+      (cond
+        ((fx>= p n) (fail label p "expected a value, found the end of the file"))
+        ((fx= (at txt p) 40)
+         (if (fx>= depth 32)
+           (fail label p "expected at most 32 levels of nesting, found deeper nesting")
+           (parse-items label txt (fx+ p 1) n (fx+ depth 1) atoms nil)))
+        ((fx= (at txt p) 41) (fail label p "expected a value, found a closing parenthesis"))
+        ((fx= (at txt p) 34)
+         (let ((r (parse-string-body label txt (fx+ p 1) n nil)))
+           (vec (vec "str" (at r 0)) (at r 1) (charge-atom label p atoms))))
+        (t
+         (let ((end (token-end label txt p n)))
+           (vec (token-atom label p (sub txt p end)) end (charge-atom label p atoms)))))))
+
+  ;; Parses exactly one top-level form from txt. max-bytes is 256 KiB for manifests; generated files that list
+  ;; many packages or tree files pass their own larger bound, and the atom and nesting limits always apply.
+  (def parse-sexp ((label str) (txt str) (max-bytes i64)) -> any
+    (cond
+      ((fx> (len txt) max-bytes)
+       (fail label 0 (cat "expected at most " (str max-bytes) " bytes, found " (str (len txt)) " bytes")))
+      ((fx= (len txt) 0) (fail label 0 "expected one top-level form, found an empty file"))
+      (t
+       (let* ((r (parse-value label txt 0 (len txt) 0 0))
+              (p (skip-space txt (at r 1) (len txt))))
+         (if (fx< p (len txt))
+           (fail label p "expected exactly one top-level form, found trailing data")
+           (at r 0))))))
+
+  ;; True when v is an atom with the given tag.
+  (def- atom-tag-p ((v any) (tag str)) -> bool
+    (and (vecp v) (fx= (len v) 2) (equal (at v 0) tag)))
+
+  ;; True when v is a symbol atom.
+  (def sym-p ((v any)) -> bool (atom-tag-p v "sym"))
+
+  ;; True when v is a string atom.
+  (def text-p ((v any)) -> bool (atom-tag-p v "str"))
+
+  ;; True when v is a non-negative integer atom.
+  (def int-p ((v any)) -> bool (atom-tag-p v "int"))
+
+  ;; Returns the name of a symbol atom, or the empty string for anything else.
+  (def sym-name ((v any)) -> str (if (sym-p v) (at v 1) ""))
+
+  ;; Returns the value of a string atom, or the empty string for anything else.
+  (def text-value ((v any)) -> str (if (text-p v) (at v 1) ""))
+
+  ;; Returns the value of an integer atom, or -1 for anything else.
+  (def int-value ((v any)) -> i64 (if (int-p v) (at v 1) -1))
+
+  ;; Returns the head symbol of a list form such as (deps ...), or the empty string when it has none.
+  (def form-head ((v any)) -> str
+    (if (and (pairp v) (sym-p (car v))) (sym-name (car v)) ""))
+
+  ;; Escapes one chunk of s0 from i into reversed chunks. The one quoting rule covers quote, backslash, LF, and
+  ;; tab; any other control byte refuses to render instead of producing a file the parser would reject.
+  (def- quote-loop ((s0 str) (i i64) (n i64) (start i64) (chunks (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse (if (fx> n start) (cons (sub s0 start n) chunks) chunks)))
+      (let ((b (at s0 i)))
+        (cond
+          ((and (fx>= b 32) (fx<= b 126) (not (fx= b 34)) (not (fx= b 92)))
+           (quote-loop s0 (fx+ i 1) n start chunks))
+          (t
+           (let ((esc (cond ((fx= b 34) "\\\"") ((fx= b 92) "\\\\") ((fx= b 10) "\\n") ((fx= b 9) "\\t")
+                            (t (error "cannot render a control or non-ASCII byte in a format 1 string"))))
+                 (with-run (if (fx> i start) (cons (sub s0 start i) chunks) chunks)))
+             (quote-loop s0 (fx+ i 1) n (fx+ i 1) (cons esc with-run))))))))
+
+  ;; Renders s0 as a quoted format 1 string, the single quoting rule the byte-stable files rely on.
+  (def quote-string ((s0 str)) -> str
+    (cat "\"" (quote-loop s0 0 (len s0) 0 nil) "\"")))

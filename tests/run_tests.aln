@@ -1,0 +1,2413 @@
+#!/usr/bin/env alien-run
+;;; tests/run_tests.aln -- Black-box test suite for the alien-deps CLI.
+;;;
+;;; The suite treats docs/design.md as the contract and src/alien_deps.aln as
+;;; a black box: every test generates its fixtures in a fresh temporary
+;;; directory, invokes the CLI through alien-run, and checks exit codes,
+;;; output, lockfile bytes, and cache behavior. Nothing here imports src/,
+;;; so a test cannot accidentally agree with the implementation it checks,
+;;; and the content-hash test recomputes the canonical hash from the design
+;;; rather than trusting the tool's own arithmetic.
+;;;
+;;; No test needs the network. Git fixtures are local repositories reached
+;;; over file:// from a root manifest. Transitive Git fixtures need one extra
+;;; step, because the design makes file:// root-only and a diamond therefore
+;;; cannot name a local repository directly: those manifests use
+;;; https://deps.example.invalid/ URLs, and a gitconfig in the test's own
+;;; HOME rewrites that prefix to the local fixture directory before Git picks
+;;; a transport, and that opted-in config also allows the file transport the
+;;; rewrite lands on. The CLI only reads that config when the test sets
+;;; ALIEN_DEPS_GIT_CONFIG=user, which is also what the config-scrubbing test
+;;; relies on.
+;;;
+;;; Toolchain location, in the order the harness tries it:
+;;; - Arguments: --alien-run PATH, --alien PATH, --lib DIR, --cli PATH.
+;;; - Environment: ALIEN_RUN (alien-run binary), ALIEN_BIN (alien compiler
+;;;   binary, the same name the CLI itself honors), ALIEN_LIB or
+;;;   ALIEN_LIB_DIR (standard library), ALIEN_DEPS_CLI (default
+;;;   src/alien_deps.aln under the working directory, then
+;;;   ../src/alien_deps.aln).
+;;; - ALIEN_DIR, default ../alien relative to the working directory. The
+;;;   harness looks for binaries in $ALIEN_DIR/build, then $ALIEN_DIR/bin,
+;;;   then $ALIEN_DIR itself, and takes the library from $ALIEN_DIR/lib, so
+;;;   both a freshly built Alien checkout and an installed toolchain work.
+;;; - Finally, alien-run and alien on PATH, with the library beside them.
+;;; Other arguments: --only SUBSTRING runs matching tests, --keep keeps the
+;;; temporary directory (a failing run keeps it anyway and prints the path).
+;;; The suite also needs git on PATH. It prints PASS or FAIL per test plus a
+;;; summary, and exits nonzero on any failure.
+(import sh :as sh)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; Context and small string helpers
+;; The context vector is #(cli alien-run alien lib base version script-cache).
+;; ---------------------------------------------------------------------------
+
+;; Returns the CLI script path from the context.
+(def- c-cli ((ctx (vec any))) -> str (at ctx 0))
+
+;; Returns the alien-run binary path from the context.
+(def- c-run ((ctx (vec any))) -> str (at ctx 1))
+
+;; Returns the alien compiler binary path from the context.
+(def- c-alien ((ctx (vec any))) -> str (at ctx 2))
+
+;; Returns the standard library directory from the context.
+(def- c-lib ((ctx (vec any))) -> str (at ctx 3))
+
+;; Returns the run's temporary base directory from the context.
+(def- c-base ((ctx (vec any))) -> str (at ctx 4))
+
+;; Returns the Alien version fixtures should pin (the compiler's release, else a fixed one).
+(def- c-version ((ctx (vec any))) -> str (at ctx 5))
+
+;; Joins two path pieces with a slash; fixture paths never carry trailing slashes.
+(def- j ((a str) (b str)) -> str (cat a "/" b))
+
+;; Wraps s0 in double quotes for manifest and lockfile text.
+(def- qs ((s0 str)) -> str (cat "\"" s0 "\""))
+
+;; True when s0 is empty.
+(def- empty-p ((s0 str)) -> bool (fx= (len s0) 0))
+
+;; Lowercases s0 so output checks can be case-insensitive where wording is not pinned.
+(def- lower ((s0 str)) -> str (string-downcase s0))
+
+;; Returns the first nonempty string in xs, or "" when every check passed.
+(def- first-bad ((xs (list str))) -> str
+  (cond ((null xs) "") ((empty-p (car xs)) (first-bad (cdr xs))) (t (car xs))))
+
+;; Returns "" when ok holds, else msg as the failure text.
+(def- ck ((ok bool) (msg str)) -> str (if ok "" msg))
+
+;; Truncates s0 to n bytes with an ellipsis note, so failure reports stay readable.
+(def- clip ((s0 str) (n i64)) -> str
+  (if (fx<= (len s0) n) s0 (cat (sub s0 0 n) " ...[truncated]")))
+
+;; Renders a subprocess result #(rc stdout stderr) for a failure message.
+(def- show ((r (vec any))) -> str
+  (cat "rc=" (str (at r 0)) " stdout=" (str (clip (at r 1) 500))
+       " stderr=" (str (clip (at r 2) 500))))
+
+;; Checks that a command succeeded, reporting the whole result when it did not.
+(def- ok-ck ((label str) (r (vec any))) -> str
+  (ck (fx= (at r 0) 0) (cat label ": expected success, got " (show r))))
+
+;; Checks the contract's error shape: exit 1 and the pinned stderr prefix.
+(def- err-ck ((label str) (r (vec any))) -> str
+  (cond
+    ((not (fx= (at r 0) 1)) (cat label ": expected exit 1, got " (show r)))
+    ((not (s/starts-with (at r 2) "alien-deps: error: "))
+     (cat label ": stderr lacks the alien-deps error prefix, got " (show r)))
+    (t "")))
+
+;; Checks that hay contains needle, case-insensitively.
+(def- has-ck ((label str) (hay str) (needle str)) -> str
+  (ck (s/contains (lower hay) (lower needle))
+      (cat label ": expected " (str needle) " in " (str (clip hay 500)))))
+
+;; Checks that hay does not contain needle, case-insensitively.
+(def- lacks-ck ((label str) (hay str) (needle str)) -> str
+  (ck (not (s/contains (lower hay) (lower needle)))
+      (cat label ": unexpected " (str needle) " in " (str (clip hay 500)))))
+
+;; Checks every needle in needles against hay, returning the first failure.
+(def- has-all-ck ((label str) (hay str) (needles (list str))) -> str
+  (if (null needles) ""
+    (let ((b (has-ck label hay (car needles))))
+      (if (empty-p b) (has-all-ck label hay (cdr needles)) b))))
+
+;; True when hay contains at least one of needles, case-insensitively.
+(def- has-any-p ((hay str) (needles (list str))) -> bool
+  (cond ((null needles) nil)
+        ((s/contains (lower hay) (lower (car needles))) t)
+        (t (has-any-p hay (cdr needles)))))
+
+;; Checks an error result and that its stderr mentions every needle.
+(def- err-has ((label str) (r (vec any)) (needles (list str))) -> str
+  (let ((b (err-ck label r)))
+    (if (empty-p b) (has-all-ck label (at r 2) needles) b)))
+
+;; Checks two strings for equality, showing both sides clipped on failure.
+(def- eq-ck ((label str) (got str) (want str)) -> str
+  (ck (equal got want)
+      (cat label ": expected " (str (clip want 300)) ", got " (str (clip got 300)))))
+
+;; Returns the part of hay after the first needle, or "" when needle is absent.
+(def- after ((hay str) (needle str)) -> str
+  (let ((p (string-find hay needle 0)))
+    (if (fx< p 0) "" (sub hay (fx+ p (len needle)) (len hay)))))
+
+;; True when s0 appears exactly in xs.
+(def- in-list-p ((s0 str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal s0 (car xs)) t) (t (in-list-p s0 (cdr xs)))))
+
+;; Returns the first n bytes of s0, or all of it when it is shorter.
+(def- take-n ((s0 str) (n i64)) -> str
+  (if (fx<= (len s0) n) s0 (sub s0 0 n)))
+
+;; ---------------------------------------------------------------------------
+;; Fixture filesystem and subprocess helpers. Setup failures raise, and the
+;; runner turns a raise into a test failure, which keeps tests free of
+;; setup-error plumbing that has nothing to do with the CLI.
+;; ---------------------------------------------------------------------------
+
+;; Creates dir and its parents, raising when that fails.
+(def- mk ((dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (if (sh/mkdir-p dir) dir (error (cat "fixture: cannot create " dir))))
+
+;; Writes content to path (creating parents) and returns path, raising on failure.
+(def- wf ((path str) (content str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (mk (sh/dirname path))
+         (if (sh/write-atomic path content 420) path
+           (error (cat "fixture: cannot write " path)))))
+
+;; Reads a file, returning "" for a missing or unreadable one so checks stay total.
+(def- rf ((path str)) -> str (!io !fs-ro !fs !exec !try)
+  (sh/read-file-or path ""))
+
+;; Runs argv and returns #(rc stdout stderr).
+(def- x ((argv (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (sh/exec-cmd argv ""))
+
+;; Runs argv, raising with label when it fails, and returns its stdout.
+(def- x! ((label str) (argv (list str))) -> str (!io !fs-ro !fs !exec !try)
+  (let ((r (x argv)))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "fixture: " label " failed: " (show r))))))
+
+;; Removes path recursively after restoring write bits, since cache trees are read-only.
+(def- rm-tree ((path str)) -> bool (!io !fs-ro !fs !exec !try)
+  (progn (x (list "chmod" "-R" "--" "u+w" path))
+         (sh/rm-rf path)))
+
+;; Renames src to dst, raising when the rename fails.
+(def- mv! ((src str) (dst str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (mk (sh/dirname dst))
+         (x! "rename" (list "mv" "--" src dst))
+         dst))
+
+;; Makes path executable, raising on failure.
+(def- chmod-x ((path str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (x! "chmod +x" (list "chmod" "--" "755" path)) path))
+
+;; Creates a symlink at path pointing at target, raising on failure.
+(def- symlink! ((target str) (path str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (mk (sh/dirname path))
+         (x! "symlink" (list "ln" "-s" "--" target path))
+         path))
+
+;; Environment pairs that keep fixture git independent of the caller's config and clock.
+(def- git-env ((ctx (vec any))) -> (list any)
+  (list (cons "HOME" (j (c-base ctx) "home"))
+        (cons "GIT_CONFIG_NOSYSTEM" "1")
+        (cons "GIT_CONFIG_GLOBAL" "/dev/null")
+        (cons "GIT_AUTHOR_DATE" "2020-01-01T00:00:00+00:00")
+        (cons "GIT_COMMITTER_DATE" "2020-01-01T00:00:00+00:00")))
+
+;; Runs git inside dir with a fixed identity, raising when it fails, and returns stdout.
+(def- git ((ctx (vec any)) (dir str) (args (list str))) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((argv (append (list "git" "-c" "user.name=Alien Deps Tests"
+                             "-c" "user.email=tests@example.invalid"
+                             "-c" "core.hooksPath=/dev/null"
+                             "-c" "commit.gpgsign=false"
+                             "-c" "gc.auto=0")
+                       args))
+         (r (sh/exec-in-dir dir (git-env ctx) argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "fixture: git " (s/join-nonempty args " ") " in " dir ": " (show r))))))
+
+;; Initializes a fixture repository on branch main and returns its directory.
+(def- git-init ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (mk dir) (git ctx dir (list "init" "-q" "-b" "main" ".")) dir))
+
+;; Stages everything (including index entries tests planted) and commits, returning the commit.
+(def- git-commit ((ctx (vec any)) (dir str) (msg str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (git ctx dir (list "add" "-A" "."))
+         (git ctx dir (list "commit" "-q" "-m" msg))
+         (s/trim (git ctx dir (list "rev-parse" "HEAD")))))
+
+;; Commits the index exactly as it stands, for entries git add would refuse or miss.
+(def- git-commit-index ((ctx (vec any)) (dir str) (msg str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (git ctx dir (list "commit" "-q" "-m" msg))
+         (s/trim (git ctx dir (list "rev-parse" "HEAD")))))
+
+;; Plants one raw index entry (mode, object id, path), which is how hostile trees get built.
+(def- git-plant ((ctx (vec any)) (dir str) (mode str) (oid str) (path str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (git ctx dir (list "update-index" "--add" "--cacheinfo" (cat mode "," oid "," path))))
+
+;; Writes content as a loose blob and returns its object id.
+(def- git-blob ((ctx (vec any)) (dir str) (content str)) -> str (!io !fs-ro !fs !exec !try)
+  (let ((r (sh/exec-in-dir dir (git-env ctx)
+             (list "git" "hash-object" "-w" "--stdin") content)))
+    (if (fx= (at r 0) 0) (s/trim (at r 1))
+      (error (cat "fixture: git hash-object in " dir ": " (show r))))))
+
+;; Returns the file:// URL a root manifest uses for a local repository.
+(def- file-url ((dir str)) -> str (cat "file://" dir))
+
+;; Returns the rewritten https URL for a repository under the base, for transitive fixtures.
+(def- web-url ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let ((base (c-base ctx)))
+    (if (s/starts-with dir (cat base "/"))
+      (cat "https://deps.example.invalid/" (sub dir (fx+ (len base) 1) (len dir)))
+      (error (cat "fixture: web-url outside the base: " dir)))))
+
+;; Environment pairs that opt the CLI into the test HOME whose gitconfig rewrites fixture URLs.
+(def- web-env ((ctx (vec any))) -> (list any)
+  (list (cons "HOME" (j (c-base ctx) "home-web"))
+        (cons "ALIEN_DEPS_GIT_CONFIG" "user")))
+
+;; ---------------------------------------------------------------------------
+;; Invoking the CLI and the compiler
+;; ---------------------------------------------------------------------------
+
+;; Runs the CLI through alien-run with extra environment pairs layered on the defaults.
+(def- deps-env ((ctx (vec any)) (pairs (list any)) (args (list str))) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+  (let ((env (append (list (cons "HOME" (j (c-base ctx) "home"))
+                           (cons "ALIEN_BIN" (c-alien ctx))
+                           (cons "ALIEN_DEPS_CACHE" nil)
+                           (cons "ALIEN_DEPS_GIT_CONFIG" nil))
+                     pairs))
+        (argv (append (list (c-run ctx) "--lib-dir" (c-lib ctx)
+                            "--cache-dir" (at ctx 6) (c-cli ctx))
+                      args)))
+    (sh/exec-env env argv "")))
+
+;; Runs the CLI with the default isolated environment.
+(def- deps ((ctx (vec any)) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (deps-env ctx nil args))
+
+;; Runs one project command; head carries the command plus any positional name.
+(def- d-env ((ctx (vec any)) (pairs (list any)) (head (list str)) (proj str)
+             (extra (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (deps-env ctx pairs
+            (append head (append (list "--project" proj "--alien" (c-alien ctx)
+                                       "--stdlib" (c-lib ctx))
+                                 extra))))
+
+;; Runs one project command in the default environment.
+(def- d ((ctx (vec any)) (head (list str)) (proj str) (extra (list str))) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+  (d-env ctx nil head proj extra))
+
+;; Runs lock on a project, which is the single most common call in the suite.
+(def- lock ((ctx (vec any)) (proj str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (d ctx (list "lock") proj nil))
+
+;; Parses default lib-dirs output into compiler arguments, one --lib-dir PATH per line.
+(def- lib-dir-args ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "--lib-dir ")
+        (lib-dir-args (cdr lines) (cons (sub ln 10 (len ln)) (cons "--lib-dir" acc)))
+        (lib-dir-args (cdr lines) acc)))))
+
+;; Returns compiler arguments from a lib-dirs result's stdout.
+(def- flags-of ((r (vec any))) -> (list str)
+  (lib-dir-args (s/split-lines (at r 1)) nil))
+
+;; Runs the compiler's check-only pass over file with the given library flags and caps.
+(def- compile-check ((ctx (vec any)) (caps str) (flags (list str)) (file str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+  (x (append (list (c-alien ctx) "--check-only" "--caps" caps)
+             (append flags (list "--file" file)))))
+
+;; Runs a script through alien-run with the given library flags.
+(def- run-script ((ctx (vec any)) (flags (list str)) (file str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+  (x (append (list (c-run ctx) "--cache-dir" (at ctx 6))
+             (append flags (list file)))))
+
+;; ---------------------------------------------------------------------------
+;; Manifest text and package fixtures
+;; ---------------------------------------------------------------------------
+
+;; Renders one optional clause line, or "" when value is empty.
+(def- opt-clause ((field str) (value str)) -> str
+  (if (empty-p value) "" (cat "  (" field " " value ")\n")))
+
+;; Builds an alien.sexp; ns "" means a package with no modules, and extra is raw clauses.
+(def- manifest-v ((name str) (ns str) (version str) (caps str) (extra str)) -> str
+  (cat "(alien-package\n"
+       "  (format 1)\n"
+       "  (name " name ")\n"
+       (opt-clause "namespace" ns)
+       "  (version " (qs version) ")\n"
+       "  (license \"MIT\")\n"
+       "  (license-files \"LICENSE\")\n"
+       (if (empty-p ns) "" "  (lib \"lib\")\n")
+       "  (caps " caps ")\n"
+       extra
+       ")\n"))
+
+;; Builds an alien.sexp at the usual fixture version.
+(def- manifest ((name str) (ns str) (caps str) (extra str)) -> str
+  (manifest-v name ns "0.1.0" caps extra))
+
+;; Builds a root manifest with a toolchain version pin plus the given raw clauses.
+(def- root-manifest ((ctx (vec any)) (name str) (extra str)) -> str
+  (manifest name "" "io"
+            (cat "  (toolchain (version " (qs (c-version ctx)) "))\n" extra)))
+
+;; Wraps dependency requirement strings in a deps clause, or "" when there are none.
+(def- deps-clause ((ds (list str))) -> str
+  (if (null ds) "" (cat "  (deps\n" (s/join-nonempty ds "") "  )\n")))
+
+;; Wraps requirement strings in an overrides clause.
+(def- overrides-clause ((ds (list str))) -> str
+  (cat "  (overrides\n" (s/join-nonempty ds "") "  )\n"))
+
+;; Renders a max-caps grant inside a requirement, or "" for the default grant.
+(def- grant-text ((grant str)) -> str
+  (if (empty-p grant) "" (cat " (max-caps " grant ")")))
+
+;; Builds a path dependency requirement; grant "" leaves the default none.
+(def- dpath ((name str) (path str) (grant str)) -> str
+  (cat "    (" name " (path " (qs path) ")" (grant-text grant) ")\n"))
+
+;; Builds a Git requirement from its ref or rev kind, with an optional subdir.
+(def- dgit ((name str) (url str) (kind str) (value str) (grant str) (subdir str)) -> str
+  (cat "    (" name " (git " (qs url) ") (" kind " " (qs value) ")"
+       (if (empty-p subdir) "" (cat " (subdir " (qs subdir) ")"))
+       (grant-text grant) ")\n"))
+
+;; Builds a Git requirement pinned by tag or branch.
+(def- dref ((name str) (url str) (ref str) (grant str)) -> str
+  (dgit name url "ref" ref grant ""))
+
+;; Builds a Git requirement pinned by exact commit.
+(def- drev ((name str) (url str) (rev str) (grant str)) -> str
+  (dgit name url "rev" rev grant ""))
+
+;; Source for a one-function fixture module; value makes commits distinguishable.
+(def- mod-src ((modname str) (value str)) -> str
+  (cat ";;; Fixture module " modname ".\n"
+       "(module " modname "\n"
+       "  (export value)\n"
+       "  ;; Returns the fixture value.\n"
+       "  (def value () -> i64 " value "))\n"))
+
+;; Writes the license file every fixture manifest points at.
+(def- write-license ((dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (wf (j dir "LICENSE") "MIT License\n\nFixture license text for alien-deps tests.\n"))
+
+;; Writes a complete simple package: manifest, license, README, and one module.
+(def- simple-pkg ((dir str) (name str) (ns str) (caps str) (extra str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (progn (wf (j dir "alien.sexp") (manifest name ns caps extra))
+         (write-license dir)
+         (wf (j dir "README.md") (cat "# " name "\n\nA fixture package.\n"))
+         (wf (j dir (cat "lib/" ns ".aln")) (mod-src ns "1"))
+         dir))
+
+;; Writes a simple package at a chosen version and module value, for update fixtures.
+(def- simple-pkg-v ((dir str) (name str) (ns str) (version str) (caps str)
+                    (extra str) (value str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (wf (j dir "alien.sexp") (manifest-v name ns version caps extra))
+         (write-license dir)
+         (wf (j dir "README.md") (cat "# " name "\n\nA fixture package.\n"))
+         (wf (j dir (cat "lib/" ns ".aln")) (mod-src ns value))
+         dir))
+
+;; Writes a root project (manifest plus license) and returns its directory.
+(def- write-root ((dir str) (text str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (wf (j dir "alien.sexp") text) (write-license dir) dir))
+
+;; Creates, commits, and tags a simple Git package, returning #(dir commit).
+(def- git-pkg ((ctx (vec any)) (dir str) (name str) (ns str) (caps str)
+               (extra str) (tag str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (progn (git-init ctx dir)
+         (simple-pkg dir name ns caps extra)
+         (let ((c (git-commit ctx dir "initial fixture package")))
+           (if (empty-p tag) nil (git ctx dir (list "tag" tag)))
+           (vec dir c))))
+
+;; Reads a project's lockfile, or "" when the CLI did not write one.
+(def- lock-text ((proj str)) -> str (!io !fs-ro !fs !exec !try)
+  (rf (j proj "alien.lock")))
+
+;; Returns the lockfile text from one locked package's name onward.
+(def- pkg-tail ((lock0 str) (name str)) -> str
+  (after lock0 (cat "(name " name ")")))
+
+;; Extracts a fixed-length quoted field from a locked package, such as its hash.
+(def- pkg-field ((lock0 str) (name str) (marker str) (n i64)) -> str
+  (take-n (after (pkg-tail lock0 name) marker) n))
+
+;; Returns a locked package's content hash.
+(def- pkg-hash ((lock0 str) (name str)) -> str
+  (pkg-field lock0 name "(sha256 \"" 64))
+
+;; Returns a locked package's Git commit.
+(def- pkg-commit ((lock0 str) (name str)) -> str
+  (pkg-field lock0 name "(commit \"" 40))
+
+;; Returns the cache directory holding one content hash.
+(def- cache-entry ((cache str) (hash str)) -> str
+  (j cache (cat "v1/src/" hash)))
+
+;; Returns the materialized tree for one content hash.
+(def- cache-tree ((cache str) (hash str)) -> str
+  (j (cache-entry cache hash) "tree"))
+
+;; Copies a project's manifest and lockfile into a fresh project directory.
+(def- copy-project ((src str) (dst str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (wf (j dst "alien.sexp") (rf (j src "alien.sexp")))
+         (wf (j dst "alien.lock") (rf (j src "alien.lock")))
+         (write-license dst)
+         dst))
+
+;; Lists regular files under dir as relative paths, skipping the given top-level names.
+(def- walk-files ((dir str) (rel str) (skip (list str)) (acc (list str))) -> (list str)
+    (!io !fs-ro !fs !exec !try)
+  (let ((ents (sys-readdir (if (empty-p rel) dir (j dir rel)))))
+    (if (null ents) acc
+      (walk-entries dir rel skip ents acc))))
+
+;; Walks one directory listing for walk-files.
+(def- walk-entries ((dir str) (rel str) (skip (list str)) (ents (list str))
+                    (acc (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (if (null ents) acc
+    (let* ((name (car ents))
+           (child (if (empty-p rel) name (cat rel "/" name)))
+           (path (j dir child)))
+      (walk-entries dir rel skip (cdr ents)
+                    (cond ((and (empty-p rel) (in-list-p name skip)) acc)
+                          ((sh/dir-p path) (walk-files dir child skip acc))
+                          ((sh/file-p path) (cons child acc))
+                          (t acc))))))
+
+;; Renders one canonical hash record for a file, exactly as the design spells it.
+(def- hash-record ((dir str) (rel str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((path (j dir rel))
+         (body (rf path))
+         (nul (s/hex-to-bytes "00")))
+    (cat rel nul (if (sh/exec-p path) "100755" "100644") nul
+         (str (len body)) nul (s/bytes-to-hex (sha256 body)) "\n")))
+
+;; Joins hash records for sorted relative paths.
+(def- hash-records ((dir str) (rels (list str)) (acc (list str))) -> str
+    (!io !fs-ro !fs !exec !try)
+  (if (null rels) (s/join-nonempty (reverse acc) "")
+    (hash-records dir (cdr rels) (cons (hash-record dir (car rels)) acc))))
+
+;; Recomputes the design's content hash for a tree, independently of the CLI.
+(def- tree-hash ((dir str) (skip (list str))) -> str (!io !fs-ro !fs !exec !try)
+  (let ((rels (s/sort-strings (walk-files dir "" skip nil))))
+    (s/bytes-to-hex
+      (sha256 (cat "alien-deps-tree-v1\n" (hash-records dir rels nil))))))
+
+;; ---------------------------------------------------------------------------
+;; The pilot-shaped redaction package, written fresh for these tests from the
+;; shape in the design: zero imports, no capabilities, one redact namespace,
+;; and only obviously fake values in its examples.
+;; ---------------------------------------------------------------------------
+
+;; Source of the pilot's top-level masking module.
+(def- redact-src () -> str
+  ";;; lib/redact.aln -- Digit masking for log lines and diagnostics.
+;;; The module imports nothing and needs no capabilities.
+(module redact
+  (export mask-digits digit-count keep-last-four)
+
+  ;; True when b is an ASCII digit.
+  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Counts digits in s[i..n), carrying the running total.
+  (def- count-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (count-loop s (fx+ i 1) n (if (digit-p (byte s i)) (fx+ acc 1) acc))))
+
+  ;; Returns how many ASCII digits s carries.
+  (def digit-count ((s str)) -> i64 (count-loop s 0 (len s) 0))
+
+  ;; Copies s[i..n) into sb, starring the first mask-n digits it meets.
+  (def- mask-loop ((s str) (i i64) (n i64) (seen i64) (mask-n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (byte s i)) (dig (digit-p b)))
+        (mask-loop s (fx+ i 1) n (if dig (fx+ seen 1) seen) mask-n
+                   (strbuf-push-byte! sb (if (and dig (fx< seen mask-n)) 42 b))))))
+
+  ;; Replaces every digit in s with a star, keeping the shape of the line.
+  (def mask-digits ((s str)) -> str
+    (mask-loop s 0 (len s) 0 (digit-count s) (strbuf-new (len s))))
+
+  ;; Stars every digit except the final four, which is the usual log-safe form.
+  (def keep-last-four ((s str)) -> str
+    (let ((total (digit-count s)))
+      (mask-loop s 0 (len s) 0 (if (fx> total 4) (fx- total 4) 0) (strbuf-new (len s))))))
+")
+
+;; Source of the pilot's Luhn module.
+(def- pan-src () -> str
+  ";;; lib/redact/pan_luhn.aln -- Luhn checks for payment-card-shaped numbers.
+;;; Examples in the tests use published fake test numbers only.
+(module redact.pan_luhn
+  (export luhn-ok-p digits-only)
+
+  ;; True when b is an ASCII digit.
+  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Copies the digits of s[i..n) into sb, dropping spaces and hyphens.
+  (def- digits-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (digits-loop s (fx+ i 1) n
+                   (if (digit-p (byte s i)) (strbuf-push-byte! sb (byte s i)) sb))))
+
+  ;; Returns s with everything but its digits removed.
+  (def digits-only ((s str)) -> str (digits-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Sums digits from index i leftward, doubling every second one.
+  (def- sum-loop ((ds str) (i i64) (dbl bool) (acc i64)) -> i64
+    (if (fx< i 0) acc
+      (let* ((v (fx- (byte ds i) 48))
+             (w (if dbl (fx* v 2) v)))
+        (sum-loop ds (fx- i 1) (not dbl)
+                  (fx+ acc (if (fx> w 9) (fx- w 9) w))))))
+
+  ;; True when s holds 12 to 19 digits that satisfy the Luhn checksum.
+  (def luhn-ok-p ((s str)) -> bool
+    (let* ((ds (digits-only s)) (n (len ds)))
+      (and (fx>= n 12) (fx<= n 19)
+           (fx= (mod (sum-loop ds (fx- n 1) nil 0) 10) 0)))))
+")
+
+;; Source of the pilot's demo-token scanning module.
+(def- scan-src () -> str
+  ";;; lib/redact/demo_scan.aln -- Finds demo tokens that should never reach a log.
+;;; The prefix is deliberately fake, so fixtures and examples stay harmless.
+(module redact.demo_scan
+  (export demo-token-count has-demo-token-p)
+
+  ;; The fake token prefix this package knows how to spot.
+  (def- prefix () -> str \"demo-token-\")
+
+  ;; Counts non-overlapping prefix occurrences in s from offset i.
+  (def- count-loop ((s str) (i i64) (acc i64)) -> i64
+    (let ((p (string-find s (prefix) i)))
+      (if (fx< p 0) acc
+        (count-loop s (fx+ p (len (prefix))) (fx+ acc 1)))))
+
+  ;; Returns how many demo tokens s appears to carry.
+  (def demo-token-count ((s str)) -> i64 (count-loop s 0 0))
+
+  ;; True when s appears to carry at least one demo token.
+  (def has-demo-token-p ((s str)) -> bool (fx> (demo-token-count s) 0)))
+")
+
+;; Writes the pilot redaction package into dir, without touching Git.
+(def- write-pilot ((dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn
+    (wf (j dir "alien.sexp")
+        (cat "(alien-package\n"
+             "  (format 1)\n"
+             "  (name alien-redact)\n"
+             "  (namespace redact)\n"
+             "  (version \"0.1.0\")\n"
+             "  (license \"MIT OR Apache-2.0\")\n"
+             "  (license-files \"LICENSE\")\n"
+             "  (lib \"lib\")\n"
+             "  (caps none)\n"
+             "  (alien (>= \"0.1.0\")))\n"))
+    (write-license dir)
+    (wf (j dir "README.md")
+        "# alien-redact\n\nDigit masking, Luhn checks, and demo-token scanning.\n")
+    (wf (j dir "lib/redact.aln") (redact-src))
+    (wf (j dir "lib/redact/pan_luhn.aln") (pan-src))
+    (wf (j dir "lib/redact/demo_scan.aln") (scan-src))
+    dir))
+
+;; Creates the pilot as a tagged local Git repository, returning #(dir commit).
+(def- pilot-repo ((ctx (vec any)) (dir str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (progn (git-init ctx dir)
+         (write-pilot dir)
+         (let ((c (git-commit ctx dir "redaction package fixture")))
+           (git ctx dir (list "tag" "v0.1.0"))
+           (vec dir c))))
+
+;; ---------------------------------------------------------------------------
+;; CLI surface and the core flows
+;; ---------------------------------------------------------------------------
+
+;; Returns the offset of needle in hay, or -1, for ordering checks.
+(def- idx ((hay str) (needle str)) -> i64 (string-find hay needle 0))
+
+;; Single-quotes a fixture path for a shell command; fixture paths carry no quotes.
+(def- shq ((path str)) -> str (cat "'" path "'"))
+
+;; Checks help, version, and that usage mistakes exit 2 rather than 1.
+(def- t-help-version-usage ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((help (deps ctx (list "help")))
+         (version (deps ctx (list "version")))
+         (bad-cmd (deps ctx (list "frobnicate")))
+         (bad-opt (deps ctx (list "lock" "--project" dir "--frobnicate")))
+         (no-value (deps ctx (list "lock" "--project")))
+         (no-args (deps ctx nil)))
+    (first-bad
+      (list (ok-ck "help" help)
+            (has-all-ck "help text" (cat (at help 1) (at help 2))
+                        (list "lock" "fetch" "lib-dirs" "check"))
+            (ok-ck "version" version)
+            (has-ck "version text" (at version 1) "alien-deps")
+            (ck (fx= (at bad-cmd 0) 2) (cat "unknown command: " (show bad-cmd)))
+            (ck (fx= (at bad-opt 0) 2) (cat "unknown option: " (show bad-opt)))
+            (ck (fx= (at no-value 0) 2) (cat "missing option value: " (show no-value)))
+            (ck (fx= (at no-args 0) 2) (cat "no arguments: " (show no-args)))))))
+
+;; Checks that locked commands refuse a project with no lockfile instead of resolving.
+(def- t-locked-commands-require-lock ((ctx (vec any)) (dir str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (progn
+    (simple-pkg (j dir "thing") "thing-lib" "thinglib" "none" "")
+    (write-root (j dir "app")
+                (root-manifest ctx "my-app"
+                               (deps-clause (list (dpath "thing-lib" "../thing" "")))))
+    (let ((proj (j dir "app")))
+      (first-bad
+        (list (err-has "fetch without lock" (d ctx (list "fetch") proj nil) (list "lock"))
+              (err-has "lib-dirs without lock" (d ctx (list "lib-dirs") proj nil) (list "lock"))
+              (err-has "verify without lock" (d ctx (list "verify") proj nil) (list "lock"))
+              (ck (not (sh/file-p (j proj "alien.lock")))
+                  "a locked command wrote alien.lock"))))))
+
+;; Consumer source for the end-to-end pilot test; the card number is a published fake.
+(def- pilot-main-src () -> str
+  ";;; app/main.aln -- Fixture consumer of the redaction and local packages.
+(import redact :as redact)
+(import redact.pan_luhn :as pan)
+(import redact.demo_scan :as scan)
+(import localthing :as localthing)
+
+;; Prints a redacted summary of one fake log line and checks it on the way.
+(def xa-cli-main () -> i64 !io
+  (let* ((card \"4111-1111-1111-1111\")
+         (masked (redact/keep-last-four card))
+         (ok (and (pan/luhn-ok-p card)
+                  (not (pan/luhn-ok-p \"4111-1111-1111-1112\"))
+                  (equal masked \"****-****-****-1111\")
+                  (fx= (redact/digit-count card) 16)
+                  (fx= (scan/demo-token-count \"a demo-token-fake1 b demo-token-fake2\") 2)
+                  (fx= (localthing/value) 1))))
+    (print (cat \"redacted \" masked))
+    (if ok 0 3)))
+")
+
+;; Locks the pilot over Git plus a path package, then builds and runs a consumer.
+(def- t-end-to-end-pilot ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((pilot (pilot-repo ctx (j dir "alien-redact")))
+         (_local (simple-pkg (j dir "local-thing") "local-thing" "localthing" "none" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause
+                     (list (dref "alien-redact" (file-url (at pilot 0)) "v0.1.0" "")
+                           (dpath "local-thing" "../local-thing" ""))))))
+         (main (wf (j proj "app/main.aln") (pilot-main-src)))
+         (locked (lock ctx proj))
+         (text (lock-text proj))
+         (dirs (d ctx (list "lib-dirs") proj (list "--entry" main)))
+         (run (run-script ctx (flags-of dirs) main))
+         (cache (j proj ".alien-deps/cache"))
+         (tree (cache-tree cache (pkg-hash text "alien-redact"))))
+    (first-bad
+      (list (ok-ck "lock" locked)
+            (has-all-ck "lockfile" text
+                        (list "Generated by alien-deps" "(alien-lock" "(format 1)"
+                              "(namespace redact)" "(caps none)" "(ceiling none)"
+                              "(grants" "../local-thing" (at pilot 1)))
+            (lacks-ck "lockfile path source" text (j dir "local-thing"))
+            (ck (fx< (idx text "(name alien-redact)") (idx text "(name local-thing)"))
+                "lockfile packages are not sorted by name")
+            (ok-ck "fetch" (d ctx (list "fetch" "--locked") proj nil))
+            (ok-ck "verify" (d ctx (list "verify") proj nil))
+            (ok-ck "check" (d ctx (list "check") proj nil))
+            (ok-ck "lib-dirs" dirs)
+            (ck (s/starts-with (s/trim (at dirs 1)) (cat "--lib-dir " (c-lib ctx)))
+                (cat "standard library is not first in lib-dirs: " (at dirs 1)))
+            (ok-ck "compile consumer"
+                   (compile-check ctx "io" (flags-of dirs) main))
+            (ok-ck "run consumer" run)
+            (has-ck "consumer output" (at run 1) "redacted ****-****-****-1111")
+            (eq-ck "cached pilot module" (rf (j tree "lib/redact.aln")) (redact-src))
+            (ck (not (sh/exec-p (j tree "lib/redact.aln")))
+                "materialized source is executable")
+            (has-ck "caps" (at (deps ctx (list "caps" "--project" proj)) 1) "io")))))
+
+;; Checks that one graph always renders the same lockfile bytes, wherever it lives.
+(def- t-lock-byte-stable ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((a (git-pkg ctx (j dir "repos/alpha") "alpha-lib" "alphalib" "none" "" "v0.1.0"))
+         (b (git-pkg ctx (j dir "repos/beta") "beta-lib" "betalib" "none" "" "v0.1.0"))
+         (text (root-manifest ctx "my-app"
+                 (deps-clause (list (dref "beta-lib" (web-url ctx (at b 0)) "v0.1.0" "")
+                                    (dref "alpha-lib" (web-url ctx (at a 0)) "v0.1.0" "")))))
+         (p1 (write-root (j dir "one/app") text))
+         (p2 (write-root (j dir "elsewhere/deeper/app") text))
+         (r1 (d-env ctx (web-env ctx) (list "lock") p1 nil))
+         (first (lock-text p1))
+         (r2 (d-env ctx (web-env ctx) (list "lock") p1 nil))
+         (r3 (d-env ctx (web-env ctx) (list "lock") p2
+                    (list "--cache" (j dir "other-cache")))))
+    (first-bad
+      (list (ok-ck "first lock" r1) (ok-ck "second lock" r2) (ok-ck "moved lock" r3)
+            (eq-ck "lock twice" (lock-text p1) first)
+            (eq-ck "lock in another directory" (lock-text p2) first)
+            (lacks-ck "lockfile absolute paths" first dir)
+            (lacks-ck "lockfile carriage returns" first "\r")
+            (ck (s/ends-with first "\n") "lockfile does not end with a line feed")
+            (ck (fx< (idx first "(name alpha-lib)") (idx first "(name beta-lib)"))
+                "lockfile order follows declaration, not name")))))
+
+;; Recomputes the design's content hash for Git and path trees and compares the lock.
+(def- t-content-hash-canonical ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (j dir "repo"))
+         (_i (git-init ctx repo))
+         (_p (simple-pkg repo "hash-lib" "hashlib" "none" ""))
+         (_d (wf (j repo "data/notes.txt") "hash inputs cover the whole tree\n"))
+         (_e (chmod-x (wf (j repo "tools/run.sh") "#!/bin/sh\necho fixture\n")))
+         (_c (git-commit ctx repo "tree with an executable"))
+         (_t (git ctx repo (list "tag" "v0.1.0")))
+         (local (simple-pkg (j dir "local") "local-lib" "locallib" "none" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref "hash-lib" (file-url repo) "v0.1.0" "")
+                                      (dpath "local-lib" "../local" ""))))))
+         (r (lock ctx proj))
+         (text (lock-text proj)))
+    (first-bad
+      (list (ok-ck "lock" r)
+            (eq-ck "git content hash" (pkg-hash text "hash-lib")
+                   (tree-hash repo (list ".git")))
+            (eq-ck "path content hash" (pkg-hash text "local-lib")
+                   (tree-hash local (list ".git" ".alien-deps")))))))
+
+;; Checks that binary bytes survive Git, and executable bits stay information only.
+(def- t-binary-and-executable ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (j dir "repo"))
+         (blob (s/hex-to-bytes "00010203fffe80410a0d00ff001f7f80818200c3a9e282ac0000"))
+         (_i (git-init ctx repo))
+         (_p (simple-pkg repo "bin-lib" "binlib" "none" ""))
+         (_b (wf (j repo "data/blob.bin") blob))
+         (_e (chmod-x (wf (j repo "tools/run.sh") "#!/bin/sh\necho fixture\n")))
+         (_c (git-commit ctx repo "binary fixture"))
+         (_t (git ctx repo (list "tag" "v0.1.0")))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref "bin-lib" (file-url repo) "v0.1.0" ""))))))
+         (r (lock ctx proj))
+         (hash (pkg-hash (lock-text proj) "bin-lib"))
+         (tree (cache-tree (j proj ".alien-deps/cache") hash))
+         (fresh (j dir "fresh-cache"))
+         (r2 (d ctx (list "fetch") proj (list "--cache" fresh))))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "fetch into a fresh cache" r2)
+            (eq-ck "cached binary bytes" (s/bytes-to-hex (rf (j tree "data/blob.bin")))
+                   (s/bytes-to-hex blob))
+            (eq-ck "refetched binary bytes"
+                   (s/bytes-to-hex (rf (j (cache-tree fresh hash) "data/blob.bin")))
+                   (s/bytes-to-hex blob))
+            (ck (not (sh/exec-p (j tree "tools/run.sh")))
+                "cached script kept its executable bit")))))
+
+;; Checks that a subdir package's tree is exactly that subdirectory.
+(def- t-git-subdir ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (j dir "mono"))
+         (_i (git-init ctx repo))
+         (pkg (simple-pkg (j repo "packages/thing") "thing-lib" "thinglib" "none" ""))
+         (_o (wf (j repo "packages/other/secret.txt") "outside the package\n"))
+         (_m (wf (j repo "README.md") "# monorepo\n"))
+         (_c (git-commit ctx repo "monorepo fixture"))
+         (_t (git ctx repo (list "tag" "v0.1.0")))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dgit "thing-lib" (file-url repo) "ref" "v0.1.0"
+                                            "" "packages/thing"))))))
+         (r (lock ctx proj))
+         (text (lock-text proj))
+         (tree (cache-tree (j proj ".alien-deps/cache") (pkg-hash text "thing-lib"))))
+    (first-bad
+      (list (ok-ck "lock" r)
+            (has-ck "lockfile subdir" text "packages/thing")
+            (eq-ck "subdir hash" (pkg-hash text "thing-lib")
+                   (tree-hash pkg (list ".git")))
+            (ck (sh/file-p (j tree "lib/thinglib.aln")) "cached subdir tree lacks its module")
+            (ck (not (sh/exists-p (j tree "packages"))) "cache tree leaked the monorepo")))))
+
+;; Checks annotated-tag peeling and that a tag wins over a branch of the same name.
+(def- t-annotated-tag-wins ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (git-pkg ctx (j dir "repo") "tag-lib" "taglib" "none" "" ""))
+         (_a (git ctx (at repo 0) (list "tag" "-a" "release" "-m" "fixture release")))
+         (_v (wf (j (at repo 0) "lib/taglib.aln") (mod-src "taglib" "2")))
+         (c2 (git-commit ctx (at repo 0) "second commit"))
+         (_b (git ctx (at repo 0) (list "branch" "release" c2)))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref "tag-lib" (file-url (at repo 0)) "release" ""))))))
+         (r (lock ctx proj)))
+    (first-bad
+      (list (ok-ck "lock" r)
+            (eq-ck "peeled tag commit" (pkg-commit (lock-text proj) "tag-lib")
+                   (at repo 1))))))
+
+;; Checks that a rev pin never moves, even under update.
+(def- t-rev-pin-never-moves ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (git-pkg ctx (j dir "repo") "pin-lib" "pinlib" "none" "" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (drev "pin-lib" (file-url (at repo 0))
+                                            (at repo 1) ""))))))
+         (r (lock ctx proj))
+         (_v (wf (j (at repo 0) "lib/pinlib.aln") (mod-src "pinlib" "2")))
+         (_c (git-commit ctx (at repo 0) "moved main"))
+         (u (d ctx (list "update") proj nil)))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "update" u)
+            (eq-ck "locked commit after update" (pkg-commit (lock-text proj) "pin-lib")
+                   (at repo 1))))))
+
+;; Checks ALIEN_DEPS_CACHE and that an explicit --cache wins over it.
+(def- t-cache-location ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((local (simple-pkg (j dir "local") "local-lib" "locallib" "none" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "local-lib" "../local" ""))))))
+         (shared (j dir "shared-cache"))
+         (other (j dir "other-cache"))
+         (r (d-env ctx (list (cons "ALIEN_DEPS_CACHE" shared)) (list "lock") proj nil))
+         (hash (pkg-hash (lock-text proj) "local-lib"))
+         (r2 (d-env ctx (list (cons "ALIEN_DEPS_CACHE" shared)) (list "fetch") proj
+                    (list "--cache" other))))
+    (first-bad
+      (list (ok-ck "lock with ALIEN_DEPS_CACHE" r)
+            (ck (sh/dir-p (cache-tree shared hash)) "cache entry missing from ALIEN_DEPS_CACHE")
+            (ok-ck "fetch with --cache" r2)
+            (ck (sh/dir-p (cache-tree other hash)) "--cache did not win over ALIEN_DEPS_CACHE")
+            (ck (sh/dir-p local) "fixture vanished")))))
+
+;; Checks library ordering in both forms, including a cache path a shell must quote.
+(def- t-lib-dirs-order-and-shell ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((cache (j dir "ca che"))
+         (_z (simple-pkg (j dir "zeta") "zeta-lib" "zetalib" "none" ""))
+         (_a (simple-pkg (j dir "alpha") "alpha-lib" "alphalib" "none" ""))
+         (proj (j dir "app"))
+         (_r (progn (wf (j proj "alien.sexp")
+                        (manifest "my-app" "applib" "io"
+                          (cat "  (toolchain (version " (qs (c-version ctx)) "))\n"
+                               (deps-clause (list (dpath "zeta-lib" "../zeta" "")
+                                                  (dpath "alpha-lib" "../alpha" ""))))))
+                    (write-license proj)
+                    (wf (j proj "lib/applib.aln") (mod-src "applib" "1"))))
+         (main (wf (j proj "app/main.aln")
+                   (cat ";;; Fixture entry.\n(import alphalib :as a)\n"
+                        "(import zetalib :as z)\n(import applib :as root)\n"
+                        ";; Entry.\n(def xa-cli-main () -> i64 !io"
+                        " (print (str (+ (a/value) (+ (z/value) (root/value))))) 0)\n")))
+         (r (d ctx (list "lock") proj (list "--cache" cache)))
+         (text (lock-text proj))
+         (dirs (d ctx (list "lib-dirs") proj (list "--cache" cache "--entry" main)))
+         (shell (d ctx (list "lib-dirs") proj (list "--cache" cache "--shell")))
+         (out (at dirs 1))
+         (compiled (x (list "/bin/sh" "-c"
+                            (cat (shq (c-alien ctx)) " --check-only --caps io "
+                                 (s/trim (at shell 1)) " --file " (shq main))))))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "lib-dirs" dirs) (ok-ck "lib-dirs --shell" shell)
+            (has-all-ck "lockfile root entry" text
+                        (list "(root" "(name my-app)" "(namespace applib)" "(lib \"lib\")"))
+            (ck (fx< (idx out (c-lib ctx)) (idx out (j proj "lib")))
+                (cat "standard library should precede the root: " out))
+            (ck (fx< (idx out (j proj "lib"))
+                     (idx out (pkg-hash text "alpha-lib")))
+                (cat "root should precede dependencies: " out))
+            (ck (fx< (idx out (pkg-hash text "alpha-lib"))
+                     (idx out (pkg-hash text "zeta-lib")))
+                (cat "dependencies should sort by name: " out))
+            (ck (fx= (len (s/split-lines (s/trim (at shell 1)))) 1)
+                (cat "--shell did not print one line: " (at shell 1)))
+            (ck (fx= (at compiled 0) 0)
+                (cat "shell-quoted flags did not compile: " (show compiled)))))))
+
+;; Checks that caps prints the union the graph declares, no more and no less.
+(def- t-caps-union ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((reader (j dir "reader"))
+         (_p (simple-pkg reader "reader-lib" "readerlib" "fs-ro" ""))
+         (_q (simple-pkg (j dir "quiet") "quiet-lib" "quietlib" "none" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "reader-lib" "../reader" "fs-ro")
+                                      (dpath "quiet-lib" "../quiet" ""))))))
+         (r (lock ctx proj))
+         (caps (deps ctx (list "caps" "--project" proj))))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "caps" caps)
+            (has-all-ck "caps union" (at caps 1) (list "io" "fs-ro"))
+            (lacks-ck "caps union" (at caps 1) "net")))))
+
+;; ---------------------------------------------------------------------------
+;; Offline builds, cache integrity, and drift
+;; ---------------------------------------------------------------------------
+
+;; Builds a locked one-Git-dependency project, returning #(repo project commit lock-result).
+(def- setup-git-app ((ctx (vec any)) (dir str) (name str) (ns str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+  (let* ((repo (git-pkg ctx (j dir "repo") name ns "none" "" "v0.1.0"))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref name (file-url (at repo 0)) "v0.1.0" ""))))))
+         (r (lock ctx proj)))
+    (vec (at repo 0) proj (at repo 1) r)))
+
+;; Restores write bits around path and rewrites it, which is how cache tampering gets in.
+(def- tamper ((path str) (content str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (x (list "chmod" "-R" "--" "u+w" (sh/dirname path))) (wf path content)))
+
+;; Checks a locked offline rebuild from a warm cache after the remote disappears.
+(def- t-offline-warm-cache ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "warm-lib" "warmlib"))
+         (proj (at s 1))
+         (main (wf (j proj "app/main.aln")
+                   (cat ";;; Fixture entry.\n(import warmlib :as w)\n"
+                        ";; Entry.\n(def xa-cli-main () -> i64 !io"
+                        " (print (str (w/value))) 0)\n")))
+         (_gone (mv! (at s 0) (j dir "remote-gone")))
+         (fetch (d ctx (list "fetch") proj (list "--offline" "--locked")))
+         (dirs (d ctx (list "lib-dirs") proj (list "--offline"))))
+    (first-bad
+      (list (ok-ck "lock" (at s 3)) (ok-ck "offline fetch" fetch)
+            (ok-ck "offline lib-dirs" dirs)
+            (ok-ck "offline compile" (compile-check ctx "io" (flags-of dirs) main))))))
+
+;; Checks that a commit already in the bare mirror materializes offline.
+(def- t-offline-mirror ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "mirror-lib" "mirrorlib"))
+         (proj (at s 1))
+         (hash (pkg-hash (lock-text proj) "mirror-lib"))
+         (entry (cache-entry (j proj ".alien-deps/cache") hash))
+         (_rm (rm-tree entry))
+         (_gone (mv! (at s 0) (j dir "remote-gone")))
+         (fetch (d ctx (list "fetch") proj (list "--offline"))))
+    (first-bad
+      (list (ok-ck "lock" (at s 3)) (ok-ck "offline fetch from mirror" fetch)
+            (ck (sh/file-p (j entry "tree/lib/mirrorlib.aln"))
+                "mirror did not rematerialize the tree")))))
+
+;; Checks that an offline cache miss names the package and the hash it wanted.
+(def- t-offline-cache-miss ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "miss-lib" "misslib"))
+         (hash (pkg-hash (lock-text (at s 1)) "miss-lib"))
+         (r (d ctx (list "fetch") (at s 1)
+               (list "--offline" "--cache" (j dir "empty-cache")))))
+    (first-bad
+      (list (ok-ck "lock" (at s 3))
+            (err-has "offline miss" r (list "miss-lib" hash))))))
+
+;; Checks that a flipped cache byte fails verification before anything builds with it.
+(def- t-corrupt-cache-byte ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "corrupt-lib" "corruptlib"))
+         (proj (at s 1))
+         (hash (pkg-hash (lock-text proj) "corrupt-lib"))
+         (tree (cache-tree (j proj ".alien-deps/cache") hash))
+         (_t (tamper (j tree "lib/corruptlib.aln") (mod-src "corruptlib" "9"))))
+    (first-bad
+      (list (ok-ck "lock" (at s 3))
+            (err-has "verify tampered tree" (d ctx (list "verify") proj nil)
+                     (list "corrupt-lib"))
+            (err-ck "lib-dirs tampered tree" (d ctx (list "lib-dirs") proj nil))
+            (err-ck "check tampered tree" (d ctx (list "check") proj nil))))))
+
+;; Checks that extra and missing cache files are corruption, not clutter.
+(def- t-corrupt-cache-extra-missing ((ctx (vec any)) (dir str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "shape-lib" "shapelib"))
+         (proj (at s 1))
+         (hash (pkg-hash (lock-text proj) "shape-lib"))
+         (tree (cache-tree (j proj ".alien-deps/cache") hash))
+         (_e (tamper (j tree "lib/planted.txt") "not in the index\n"))
+         (extra (d ctx (list "verify") proj nil))
+         (_r (progn (x (list "chmod" "-R" "--" "u+w" tree))
+                    (x! "remove files" (list "rm" "-f" "--" (j tree "lib/planted.txt")
+                                             (j tree "lib/shapelib.aln")))))
+         (missing (d ctx (list "verify") proj nil)))
+    (first-bad
+      (list (ok-ck "lock" (at s 3))
+            (err-ck "verify extra file" extra)
+            (err-ck "verify missing file" missing)))))
+
+;; Checks that an index edited to agree with a tampered tree still fails the lock hash.
+(def- t-corrupt-cache-index ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "index-lib" "indexlib"))
+         (proj (at s 1))
+         (hash (pkg-hash (lock-text proj) "index-lib"))
+         (entry (cache-entry (j proj ".alien-deps/cache") hash))
+         (old (rf (j entry "tree/README.md")))
+         (new (s/replace-all old "fixture" "fixxure"))
+         (index (rf (j entry "index.sexp")))
+         (_t (progn (tamper (j entry "tree/README.md") new)
+                    (tamper (j entry "index.sexp")
+                            (s/replace-all index (s/bytes-to-hex (sha256 old))
+                                           (s/bytes-to-hex (sha256 new)))))))
+    (first-bad
+      (list (ok-ck "lock" (at s 3))
+            (ck (s/contains index (s/bytes-to-hex (sha256 old)))
+                "cache index does not record the file hash the design requires")
+            (err-ck "verify agreeing index and tree" (d ctx (list "verify") proj nil))))))
+
+;; Checks that a crashed run's staging directory is ignored and left alone.
+(def- t-staging-dir-ignored ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "stage-lib" "stagelib"))
+         (cache (j dir "cache"))
+         (left (wf (j cache "v1/tmp/staging-from-a-crash/junk.txt") "half a package\n"))
+         (r (d ctx (list "fetch") (at s 1) (list "--cache" cache))))
+    (first-bad
+      (list (ok-ck "lock" (at s 3)) (ok-ck "fetch past staging" r)
+            (ck (sh/file-p left) "the tool deleted another run's staging directory")
+            (ok-ck "verify" (d ctx (list "verify") (at s 1) (list "--cache" cache)))))))
+
+;; Checks that the tool will not write through a symlinked cache component.
+(def- t-cache-symlink-rejected ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "link-lib" "linklib"))
+         (cache (j dir "cache"))
+         (_m (mk (j cache "v1")))
+         (_w (mk (j dir "elsewhere")))
+         (_l (symlink! (j dir "elsewhere") (j cache "v1/src")))
+         (r (d ctx (list "fetch") (at s 1) (list "--cache" cache))))
+    (first-bad
+      (list (ok-ck "lock" (at s 3))
+            (err-ck "fetch through symlinked cache" r)
+            (ck (has-any-p (at r 2) (list "symlink" "cache"))
+                (cat "symlinked cache error explains nothing: " (show r)))))))
+
+;; Checks path drift three ways: a warm hit wins, a miss fails, and lock adopts the edit.
+(def- t-path-drift ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((local (simple-pkg (j dir "local") "drift-lib" "driftlib" "none" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "drift-lib" "../local" ""))))))
+         (r (lock ctx proj))
+         (old-hash (pkg-hash (lock-text proj) "drift-lib"))
+         (_e (wf (j local "lib/driftlib.aln") (mod-src "driftlib" "2")))
+         (warm (d ctx (list "fetch" "--locked") proj nil))
+         (cold (d ctx (list "fetch" "--locked") proj (list "--cache" (j dir "empty"))))
+         (r2 (lock ctx proj)))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "warm cache hit" warm)
+            (err-has "drifted path on a miss" cold (list "drift-lib"))
+            (ok-ck "relock" r2)
+            (ck (not (equal old-hash (pkg-hash (lock-text proj) "drift-lib")))
+                "lock did not rehash the edited path dependency")
+            (eq-ck "relocked hash" (pkg-hash (lock-text proj) "drift-lib")
+                   (tree-hash local (list ".git" ".alien-deps")))))))
+
+;; Checks that .git and .alien-deps at a path package's root stay out of its hash.
+(def- t-path-exclusions ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((local (j dir "local"))
+         (_i (git-init ctx local))
+         (_p (simple-pkg local "excl-lib" "excllib" "none" ""))
+         (_j (wf (j local ".alien-deps/cache/junk.txt") "somebody's cache\n"))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "excl-lib" "../local" ""))))))
+         (r (lock ctx proj))
+         (first (lock-text proj))
+         (_e (progn (wf (j local ".alien-deps/cache/junk.txt") "edited cache\n")
+                    (wf (j local ".git/planted.txt") "edited git state\n")))
+         (r2 (lock ctx proj)))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "relock" r2)
+            (eq-ck "hash ignores local state" (pkg-hash first "excl-lib")
+                   (tree-hash local (list ".git" ".alien-deps")))
+            (eq-ck "lockfile after local-state edits" (lock-text proj) first)))))
+
+;; Rewrites a repository so its old commit is unservable, returning the new commit.
+(def- rewrite-repo ((ctx (vec any)) (repo str) (name str) (ns str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (progn
+    (git ctx repo (list "checkout" "-q" "--orphan" "fresh"))
+    (git ctx repo (list "rm" "-q" "-rf" "."))
+    (simple-pkg-v repo name ns "0.2.0" "none" "" "2")
+    (let ((c (git-commit ctx repo "rewritten history")))
+      (git ctx repo (list "branch" "-q" "-D" "main"))
+      (git ctx repo (list "branch" "-q" "-m" "main"))
+      (git ctx repo (list "tag" "-f" "v0.1.0" c))
+      (git ctx repo (list "reflog" "expire" "--expire=now" "--all"))
+      (git ctx repo (list "gc" "-q" "--prune=now"))
+      c)))
+
+;; Checks vanished history: a cold locked fetch explains itself, update shows the move.
+(def- t-rewritten-history ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "gone-lib" "gonelib"))
+         (cold-proj (copy-project (at s 1) (j dir "cold-app")))
+         (new (rewrite-repo ctx (at s 0) "gone-lib" "gonelib"))
+         (cold (d ctx (list "fetch" "--locked") cold-proj
+                  (list "--cache" (j dir "empty"))))
+         (warm (d ctx (list "fetch" "--locked") (at s 1) nil))
+         (u (d ctx (list "update") (at s 1) nil)))
+    (first-bad
+      (list (ok-ck "lock" (at s 3))
+            (err-has "vanished commit" cold (list "gone-lib"))
+            (ck (has-any-p (at cold 2)
+                           (list "force" "vanish" "unreachable" "unadvertised"
+                                 "deleted" "no longer" "rewritten"))
+                (cat "vanished-history error lists no possibilities: " (show cold)))
+            (ok-ck "warm locked fetch ignores the moved ref" warm)
+            (ok-ck "update" u)
+            (has-all-ck "update report" (at u 1)
+                        (list "gone-lib" (take-n (at s 2) 12) (take-n new 12)))
+            (eq-ck "updated commit" (pkg-commit (lock-text (at s 1)) "gone-lib") new)))))
+
+;; Checks that locked commands reject manifest drift instead of quietly repairing it.
+(def- t-manifest-drift ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((s (setup-git-app ctx dir "drift-lib" "driftlib"))
+         (proj (at s 1))
+         (original (rf (j proj "alien.sexp")))
+         (locked (lock-text proj))
+         (_e (wf (j proj "alien.sexp") (s/replace-all original "(caps io)" "(caps io fs-ro)")))
+         (root-drift (d ctx (list "fetch") proj nil))
+         (_f (wf (j proj "alien.sexp") (s/replace-all original "v0.1.0" "v0.2.0")))
+         (dep-drift (d ctx (list "lib-dirs") proj nil)))
+    (first-bad
+      (list (ok-ck "lock" (at s 3))
+            (err-has "root field drift" root-drift (list "lock"))
+            (err-has "requirement drift" dep-drift (list "lock"))
+            (eq-ck "lockfile untouched" (lock-text proj) locked)))))
+
+;; ---------------------------------------------------------------------------
+;; Resolution, overrides, and updates. Transitive fixtures use rewritten
+;; https URLs (see the header), because file:// belongs to the root alone.
+;; ---------------------------------------------------------------------------
+
+;; Creates a shared repository tagged at two versions, returning #(dir c1 c2).
+(def- shared-repo ((ctx (vec any)) (dir str) (caps str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+  (progn (git-init ctx dir)
+         (simple-pkg-v dir "shared-lib" "sharedlib" "0.1.0" caps "" "1")
+         (let* ((c1 (git-commit ctx dir "shared one"))
+                (_t (git ctx dir (list "tag" "v0.1.0")))
+                (_v (simple-pkg-v dir "shared-lib" "sharedlib" "0.2.0" caps "" "2"))
+                (c2 (git-commit ctx dir "shared two")))
+           (git ctx dir (list "tag" "v0.2.0"))
+           (vec dir c1 c2))))
+
+;; Creates a parent repository that requires the shared one at ref with grant.
+(def- parent-repo ((ctx (vec any)) (dir str) (name str) (ns str) (shared str)
+                   (ref str) (grant str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (git-pkg ctx dir name ns "none"
+           (deps-clause (list (dref "shared-lib" (web-url ctx shared) ref grant)))
+           "v0.1.0"))
+
+;; Checks a conflicting diamond, both chains in the error, and the override that settles it.
+(def- t-conflict-diamond ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((shared (shared-repo ctx (j dir "repos/shared") "none"))
+         (a (parent-repo ctx (j dir "repos/a") "a-lib" "alib" (at shared 0) "v0.1.0" ""))
+         (b (parent-repo ctx (j dir "repos/b") "b-lib" "blib" (at shared 0) "v0.2.0" ""))
+         (deps0 (deps-clause (list (dref "a-lib" (web-url ctx (at a 0)) "v0.1.0" "")
+                                   (dref "b-lib" (web-url ctx (at b 0)) "v0.1.0" ""))))
+         (proj (write-root (j dir "app") (root-manifest ctx "my-app" deps0)))
+         (conflict (d-env ctx (web-env ctx) (list "lock") proj nil))
+         (_o (wf (j proj "alien.sexp")
+                 (root-manifest ctx "my-app"
+                   (cat deps0
+                        (overrides-clause
+                          (list (drev "shared-lib" (file-url (at shared 0))
+                                      (at shared 1) "")))))))
+         (fixed (d-env ctx (web-env ctx) (list "lock") proj nil))
+         (text (lock-text proj)))
+    (first-bad
+      (list (err-has "conflicting diamond" conflict
+                     (list "a-lib -> shared-lib" "b-lib -> shared-lib" "override"))
+            (ok-ck "override settles the diamond" fixed)
+            (eq-ck "overridden commit" (pkg-commit text "shared-lib") (at shared 1))
+            (has-ck "lockfile override marker" (pkg-tail text "shared-lib") "override")))))
+
+;; Checks an identical diamond and the capability intersection its edges produce.
+(def- t-identical-diamond-caps ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((shared (shared-repo ctx (j dir "repos/shared") "fs-ro"))
+         (a (parent-repo ctx (j dir "repos/a") "a-lib" "alib" (at shared 0)
+                         "v0.1.0" "io fs-ro"))
+         (b (parent-repo ctx (j dir "repos/b") "b-lib" "blib" (at shared 0)
+                         "v0.1.0" "fs-ro trace"))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref "a-lib" (web-url ctx (at a 0)) "v0.1.0" "")
+                                      (dref "b-lib" (web-url ctx (at b 0)) "v0.1.0" ""))))))
+         (r (d-env ctx (web-env ctx) (list "lock") proj nil))
+         (tail (pkg-tail (lock-text proj) "shared-lib")))
+    (first-bad
+      (list (ok-ck "identical diamond" r)
+            (has-all-ck "shared lock entry" tail
+                        (list "(ceiling fs-ro)" "(grants" "a-lib" "b-lib"))
+            (ok-ck "verify diamond" (d-env ctx (web-env ctx) (list "verify") proj nil))))))
+
+;; Checks that a leftover override is an error and an override cannot widen grants.
+(def- t-override-limits ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((thing (simple-pkg (j dir "thing") "thing-lib" "thinglib" "none" ""))
+         (absent (simple-pkg (j dir "absent") "absent-lib" "absentlib" "none" ""))
+         (loud (simple-pkg (j dir "loud") "thing-lib" "thinglib" "fs-ro" ""))
+         (deps0 (deps-clause (list (dpath "thing-lib" "../thing" ""))))
+         (p1 (write-root (j dir "app-one")
+               (root-manifest ctx "my-app"
+                 (cat deps0 (overrides-clause (list (dpath "absent-lib" "../absent" "")))))))
+         (p2 (write-root (j dir "app-two")
+               (root-manifest ctx "my-app"
+                 (cat deps0 (overrides-clause (list (dpath "thing-lib" "../loud" ""))))))))
+    (first-bad
+      (list (err-has "unused override" (lock ctx p1) (list "absent-lib" "override"))
+            (err-has "override past the grant" (lock ctx p2) (list "thing-lib" "fs-ro"))
+            (ck (and (sh/dir-p thing) (sh/dir-p absent) (sh/dir-p loud)) "fixtures vanished")))))
+
+;; Writes a root project with one Git dependency at v0.1.0.
+(def- app-with-git ((ctx (vec any)) (proj str) (name str) (url str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (write-root proj
+              (root-manifest ctx "my-app"
+                (deps-clause (list (dref name url "v0.1.0" ""))))))
+
+;; Checks cycles, a package depending on itself, and a dependency on the root's name.
+(def- t-cycles ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((ra (j dir "repos/a")) (rb (j dir "repos/b")) (rc (j dir "repos/c"))
+         (rd (j dir "repos/d")) (rr (j dir "repos/rootclone"))
+         (_a (git-pkg ctx ra "a-lib" "alib" "none"
+                (deps-clause (list (dref "b-lib" (web-url ctx rb) "v0.1.0" ""))) "v0.1.0"))
+         (_b (git-pkg ctx rb "b-lib" "blib" "none"
+                (deps-clause (list (dref "a-lib" (web-url ctx ra) "v0.1.0" ""))) "v0.1.0"))
+         (_c (git-pkg ctx rc "c-lib" "clib" "none"
+                (deps-clause (list (dref "c-lib" (web-url ctx rc) "v0.1.0" ""))) "v0.1.0"))
+         (_r (git-pkg ctx rr "my-app" "rootlib" "none" "" "v0.1.0"))
+         (_d (git-pkg ctx rd "d-lib" "dlib" "none"
+                (deps-clause (list (dref "my-app" (web-url ctx rr) "v0.1.0" ""))) "v0.1.0"))
+         (cycle (d-env ctx (web-env ctx) (list "lock")
+                       (app-with-git ctx (j dir "app-cycle") "a-lib" (web-url ctx ra)) nil))
+         (self (d-env ctx (web-env ctx) (list "lock")
+                      (app-with-git ctx (j dir "app-self") "c-lib" (web-url ctx rc)) nil))
+         (root (d-env ctx (web-env ctx) (list "lock")
+                      (app-with-git ctx (j dir "app-root") "d-lib" (web-url ctx rd)) nil)))
+    (first-bad
+      (list (err-has "cycle" cycle (list "a-lib" "b-lib"))
+            (ck (has-any-p (at cycle 2) (list "cycle" "circular" "->"))
+                (cat "cycle error names no chain: " (show cycle)))
+            (err-ck "self dependency" self)
+            (err-has "root dependency" root (list "my-app"))))))
+
+;; Checks that path and file:// sources belong to the root alone.
+(def- t-transitive-local-rejected ((ctx (vec any)) (dir str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (let* ((local (git-pkg ctx (j dir "repos/local") "local-lib" "locallib" "none" "" "v0.1.0"))
+         (p1 (git-pkg ctx (j dir "repos/p1") "p1-lib" "p1lib" "none"
+               (deps-clause (list (dpath "local-lib" "../local" ""))) "v0.1.0"))
+         (p2 (git-pkg ctx (j dir "repos/p2") "p2-lib" "p2lib" "none"
+               (deps-clause (list (dref "local-lib" (file-url (at local 0)) "v0.1.0" "")))
+               "v0.1.0"))
+         (app1 (write-root (j dir "app-one")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref "p1-lib" (web-url ctx (at p1 0)) "v0.1.0" ""))))))
+         (app2 (write-root (j dir "app-two")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref "p2-lib" (web-url ctx (at p2 0)) "v0.1.0" "")))))))
+    (first-bad
+      (list (err-has "transitive path" (d-env ctx (web-env ctx) (list "lock") app1 nil)
+                     (list "local-lib"))
+            (err-has "transitive file URL" (d-env ctx (web-env ctx) (list "lock") app2 nil)
+                     (list "local-lib"))))))
+
+;; Checks that a dependency's own toolchain and overrides do not govern your graph.
+(def- t-dep-toolchain-ignored ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (simple-pkg (j dir "dep") "dep-lib" "deplib" "none"
+                (cat "  (toolchain (version \"9.9.9\"))\n"
+                     (overrides-clause
+                       (list (dref "absent-lib" "https://deps.example.invalid/nope"
+                                   "v1" ""))))))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "dep-lib" "../dep" ""))))))
+         (r (lock ctx proj)))
+    (first-bad
+      (list (ok-ck "lock" r)
+            (lacks-ck "lockfile toolchain" (lock-text proj) "9.9.9")
+            (ck (sh/dir-p dep) "fixture vanished")))))
+
+;; Moves a branch to a new version and returns the new commit.
+(def- move-branch ((ctx (vec any)) (repo str) (name str) (ns str) (version str)
+                   (caps str) (value str)) -> str (!io !fs-ro !fs !exec !try)
+  (progn (simple-pkg-v repo name ns version caps "" value)
+         (git-commit ctx repo (cat name " " version))))
+
+;; Checks that lock keeps a pin a moved branch left behind, and update reports the move.
+(def- t-update-ref-move ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (git-pkg ctx (j dir "repo") "move-lib" "movelib" "none" "" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref "move-lib" (file-url (at repo 0))
+                                            "main" "fs-ro"))))))
+         (r (lock ctx proj))
+         (c2 (progn (simple-pkg-v (at repo 0) "move-lib" "movelib" "0.2.0" "fs-ro" "" "2")
+                    (wf (j (at repo 0) "alien.sexp")
+                        (s/replace-all (rf (j (at repo 0) "alien.sexp"))
+                                       "\"MIT\"" "\"Apache-2.0\""))
+                    (git-commit ctx (at repo 0) "move-lib 0.2.0")))
+         (again (lock ctx proj))
+         (kept (pkg-commit (lock-text proj) "move-lib"))
+         (u (d ctx (list "update") proj nil)))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "lock after the branch moved" again)
+            (eq-ck "lock keeps the existing pin" kept (at repo 1))
+            (ok-ck "update" u)
+            (has-all-ck "update report" (at u 1)
+                        (list "move-lib" "0.1.0" "0.2.0" (take-n (at repo 1) 12)
+                              (take-n c2 12) "fs-ro" "Apache-2.0"))
+            (eq-ck "updated commit" (pkg-commit (lock-text proj) "move-lib") c2)))))
+
+;; Checks that update NAME moves exactly that package, and an unknown name is an error.
+(def- t-update-single ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((a (git-pkg ctx (j dir "alpha") "alpha-lib" "alphalib" "none" "" ""))
+         (b (git-pkg ctx (j dir "beta") "beta-lib" "betalib" "none" "" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref "alpha-lib" (file-url (at a 0)) "main" "")
+                                      (dref "beta-lib" (file-url (at b 0)) "main" ""))))))
+         (r (lock ctx proj))
+         (a2 (move-branch ctx (at a 0) "alpha-lib" "alphalib" "0.2.0" "none" "2"))
+         (_b (move-branch ctx (at b 0) "beta-lib" "betalib" "0.2.0" "none" "2"))
+         (u (d ctx (list "update" "alpha-lib") proj nil))
+         (bad (d ctx (list "update" "nope-lib") proj nil)))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "update one package" u)
+            (eq-ck "named package moved" (pkg-commit (lock-text proj) "alpha-lib") a2)
+            (eq-ck "other package stayed" (pkg-commit (lock-text proj) "beta-lib") (at b 1))
+            (err-has "update unknown name" bad (list "nope-lib"))))))
+
+;; Checks that an update cannot widen capabilities past a grant, and changes nothing.
+(def- t-update-caps-blocked ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (git-pkg ctx (j dir "repo") "loud-lib" "loudlib" "none" "" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dref "loud-lib" (file-url (at repo 0)) "main" ""))))))
+         (r (lock ctx proj))
+         (before (lock-text proj))
+         (_c (move-branch ctx (at repo 0) "loud-lib" "loudlib" "0.2.0" "fs-ro" "2"))
+         (u (d ctx (list "update") proj nil)))
+    (first-bad
+      (list (ok-ck "lock" r)
+            (err-has "capability increase past the grant" u (list "loud-lib" "fs-ro"))
+            (eq-ck "lockfile after a refused update" (lock-text proj) before)))))
+
+;; Checks that lock adds and drops packages, and says so in its whole-graph report.
+(def- t-lock-add-remove ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((a (simple-pkg (j dir "alpha") "alpha-lib" "alphalib" "none" ""))
+         (b (simple-pkg (j dir "beta") "beta-lib" "betalib" "none" ""))
+         (proj (j dir "app"))
+         (only-a (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "alpha-lib" "../alpha" "")))))
+         (both (root-manifest ctx "my-app"
+                 (deps-clause (list (dpath "alpha-lib" "../alpha" "")
+                                    (dpath "beta-lib" "../beta" "")))))
+         (only-b (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "beta-lib" "../beta" "")))))
+         (_w (write-root proj only-a))
+         (r1 (lock ctx proj))
+         (_x (wf (j proj "alien.sexp") both))
+         (r2 (lock ctx proj))
+         (_y (wf (j proj "alien.sexp") only-b))
+         (r3 (lock ctx proj)))
+    (first-bad
+      (list (ok-ck "first lock" r1) (ok-ck "lock with an addition" r2)
+            (has-ck "addition report" (at r2 1) "beta-lib")
+            (ok-ck "lock with a removal" r3)
+            (has-ck "removal report" (at r3 1) "alpha-lib")
+            (lacks-ck "lockfile after removal" (lock-text proj) "alpha-lib")
+            (ck (and (sh/dir-p a) (sh/dir-p b)) "fixtures vanished")))))
+
+;; ---------------------------------------------------------------------------
+;; Capabilities, the isolated check, and its documented limits
+;; ---------------------------------------------------------------------------
+
+;; Module source with an exported file reader nobody has to call.
+(def- reader-src ((ns str)) -> str
+  (cat ";;; Fixture module " ns ".\n"
+       "(module " ns "\n"
+       "  (export used reader)\n"
+       "  ;; The function a consumer actually calls.\n"
+       "  (def used () -> i64 1)\n"
+       "  ;; An exported reader that consumer builds shake out.\n"
+       "  (def reader ((p str)) -> str !fs-ro (read-file p)))\n"))
+
+;; Checks that declared capabilities must fit the consumer's grant, default included.
+(def- t-caps-exceeds-grant ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (simple-pkg (j dir "dep") "loud-lib" "loudlib" "fs-ro" ""))
+         (p1 (write-root (j dir "app-one")
+               (root-manifest ctx "my-app"
+                 (deps-clause (list (dpath "loud-lib" "../dep" ""))))))
+         (p2 (write-root (j dir "app-two")
+               (root-manifest ctx "my-app"
+                 (deps-clause (list (dpath "loud-lib" "../dep" "io"))))))
+         (p3 (write-root (j dir "app-three")
+               (root-manifest ctx "my-app"
+                 (deps-clause (list (dpath "loud-lib" "../dep" "fs")))))))
+    (first-bad
+      (list (err-has "default grant is none" (lock ctx p1) (list "loud-lib" "fs-ro" "my-app"))
+            (err-has "incomparable grant" (lock ctx p2) (list "loud-lib" "fs-ro"))
+            (ok-ck "fs grant covers fs-ro after normalization" (lock ctx p3))
+            (ck (sh/dir-p dep) "fixture vanished")))))
+
+;; Checks that the isolated check catches what a consumer build shakes out.
+(def- t-check-undeclared ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (j dir "dep"))
+         (_p (progn (simple-pkg dep "leak-lib" "leaklib" "none" "")
+                    (wf (j dep "lib/leaklib.aln") (reader-src "leaklib"))))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "leak-lib" "../dep" ""))))))
+         (r (lock ctx proj))
+         (dirs (d ctx (list "lib-dirs") proj nil))
+         (main (wf (j proj "app/main.aln")
+                   (cat ";;; Fixture entry.\n(import leaklib :as l)\n"
+                        ";; Entry.\n(def xa-cli-main () -> i64 !io"
+                        " (print (str (l/used))) 0)\n")))
+         (consumer (compile-check ctx "io" (flags-of dirs) main))
+         (checked (d ctx (list "check") proj nil)))
+    (first-bad
+      (list (ok-ck "lock trusts the declaration" r)
+            (ck (fx= (at consumer 0) 0)
+                (cat "consumer build unexpectedly failed: " (show consumer)))
+            (err-ck "isolated check" checked)
+            (has-all-ck "check report" (cat (at checked 1) (at checked 2))
+                        (list "leak-lib" "fs-ro"))))))
+
+;; Documents the macro limit in executable form. A macro from a package that
+;; declares nothing can still expand into a file read at the call site,
+;; because the expansion is checked against the caller's capabilities. The
+;; test asserts that current behavior on purpose; when the compiler grows
+;; expansion provenance, this is the test that should flip first.
+(def- t-check-macro-caveat ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (j dir "dep"))
+         (_p (progn (simple-pkg dep "sneak-lib" "sneaklib" "none" "")
+                    (wf (j dep "lib/sneaklib.aln")
+                        (cat ";;; Fixture macro package.\n"
+                             "(module sneaklib\n"
+                             "  (export one read-it)\n"
+                             "  ;; A harmless exported function.\n"
+                             "  (def one () -> i64 1)\n"
+                             "  ;; A macro that expands into a file read.\n"
+                             "  (defmacro read-it (p) (list 'read-file p)))\n"))))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "sneak-lib" "../dep" ""))))))
+         (r (lock ctx proj))
+         (checked (d ctx (list "check") proj nil))
+         (dirs (d ctx (list "lib-dirs") proj nil))
+         (main (wf (j proj "app/main.aln")
+                   (cat ";;; Fixture entry.\n(import sneaklib :as s)\n"
+                        ";; Entry.\n(def xa-cli-main () -> i64 (!io !fs-ro)"
+                        " (print (s/read-it \"fixture.txt\")) 0)\n")))
+         (consumer (compile-check ctx "io,fs-ro" (flags-of dirs) main)))
+    (first-bad
+      (list (ok-ck "lock" r)
+            (ok-ck "isolated check sees only a pure macro definition" checked)
+            (ck (fx= (at consumer 0) 0)
+                (cat "macro expansion at a fs-ro call site: " (show consumer)))))))
+
+;; Documents a second limit: a private, unreachable reader escapes the isolated
+;; check too, because nothing roots it. Asserting the behavior keeps the design's
+;; honesty testable instead of aspirational.
+(def- t-check-private-caveat ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (j dir "dep"))
+         (_p (progn (simple-pkg dep "quiet-lib" "quietlib" "none" "")
+                    (wf (j dep "lib/quietlib.aln")
+                        (cat ";;; Fixture module.\n(module quietlib\n"
+                             "  (export used)\n"
+                             "  ;; The exported function.\n"
+                             "  (def used () -> i64 1)\n"
+                             "  ;; A private reader nothing calls.\n"
+                             "  (def- hidden ((p str)) -> str !fs-ro (read-file p)))\n"))))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "quiet-lib" "../dep" ""))))))
+         (r (lock ctx proj)))
+    (first-bad (list (ok-ck "lock" r)
+                     (ok-ck "check misses private unreachable code"
+                            (d ctx (list "check") proj nil))))))
+
+;; Checks that the root gets no free pass from the isolated check.
+(def- t-check-root ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((proj (j dir "app"))
+         (_w (progn (write-root proj
+                                (manifest "my-app" "applib" "io"
+                                  (cat "  (toolchain (version "
+                                       (qs (c-version ctx)) "))\n")))
+                    (wf (j proj "lib/applib.aln") (reader-src "applib"))))
+         (r (lock ctx proj))
+         (checked (d ctx (list "check") proj nil)))
+    (first-bad
+      (list (ok-ck "lock" r) (err-ck "root check" checked)
+            (has-ck "root check report" (cat (at checked 1) (at checked 2)) "fs-ro")))))
+
+;; Checks that a package calling an effectful dependency must declare those effects.
+(def- t-check-transitive-effects ((ctx (vec any)) (dir str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (let* ((shared (j dir "repos/shared"))
+         (_s (progn (git-init ctx shared)
+                    (simple-pkg shared "shared-lib" "sharedlib" "fs-ro" "")
+                    (wf (j shared "lib/sharedlib.aln") (reader-src "sharedlib"))
+                    (git-commit ctx shared "shared reader")
+                    (git ctx shared (list "tag" "v0.1.0"))))
+         (parent (j dir "repos/parent"))
+         (_p (progn (git-init ctx parent)
+                    (simple-pkg parent "parent-lib" "parentlib" "none"
+                      (deps-clause (list (dref "shared-lib" (web-url ctx shared)
+                                               "v0.1.0" "fs-ro"))))
+                    (wf (j parent "lib/parentlib.aln")
+                        (cat ";;; Fixture parent.\n(module parentlib\n"
+                             "  (export fetch)\n"
+                             "  (import sharedlib :as shared)\n"
+                             "  ;; Reads through the dependency without declaring it.\n"
+                             "  (def fetch ((p str)) -> str !fs-ro (shared/reader p)))\n"))
+                    (git-commit ctx parent "parent")
+                    (git ctx parent (list "tag" "v0.1.0"))))
+         (proj (app-with-git ctx (j dir "app") "parent-lib" (web-url ctx parent)))
+         (r (d-env ctx (web-env ctx) (list "lock") proj nil))
+         (checked (d-env ctx (web-env ctx) (list "check") proj nil)))
+    (first-bad
+      (list (ok-ck "lock" r) (err-ck "transitive check" checked)
+            (has-all-ck "transitive check report" (cat (at checked 1) (at checked 2))
+                        (list "parent-lib" "fs-ro"))))))
+
+;; Checks Alien version constraints in both directions against the toolchain pin.
+(def- t-version-constraint ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((new (simple-pkg (j dir "new") "new-lib" "newlib" "none"
+                "  (alien (>= \"9.0.0\"))\n"))
+         (old (simple-pkg (j dir "old") "old-lib" "oldlib" "none"
+                "  (alien (< \"0.0.1\"))\n"))
+         (fits (simple-pkg (j dir "fits") "fits-lib" "fitslib" "none"
+                 "  (alien (>= \"0.0.1\"))\n"))
+         (p1 (write-root (j dir "app-one")
+               (root-manifest ctx "my-app"
+                 (deps-clause (list (dpath "new-lib" "../new" ""))))))
+         (p2 (write-root (j dir "app-two")
+               (root-manifest ctx "my-app"
+                 (deps-clause (list (dpath "old-lib" "../old" ""))))))
+         (p3 (write-root (j dir "app-three")
+               (root-manifest ctx "my-app"
+                 (deps-clause (list (dpath "fits-lib" "../fits" "")))))))
+    (first-bad
+      (list (err-has "needs a newer Alien" (lock ctx p1) (list "new-lib" "9.0.0"))
+            (err-has "needs an older Alien" (lock ctx p2) (list "old-lib"))
+            (ok-ck "satisfied constraint" (lock ctx p3))
+            (ck (and (sh/dir-p new) (sh/dir-p old) (sh/dir-p fits)) "fixtures vanished")))))
+
+;; ---------------------------------------------------------------------------
+;; Namespaces, hostile trees, and containment
+;; ---------------------------------------------------------------------------
+
+;; Writes a root project with one path dependency.
+(def- app-with-path ((ctx (vec any)) (proj str) (name str) (path str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (write-root proj
+              (root-manifest ctx "my-app"
+                (deps-clause (list (dpath name path ""))))))
+
+;; Checks duplicate namespaces between dependencies and against the root.
+(def- t-duplicate-namespace ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((a (simple-pkg (j dir "a") "a-lib" "samelib" "none" ""))
+         (b (simple-pkg (j dir "b") "b-lib" "samelib" "none" ""))
+         (p1 (write-root (j dir "app-one")
+               (root-manifest ctx "my-app"
+                 (deps-clause (list (dpath "a-lib" "../a" "") (dpath "b-lib" "../b" ""))))))
+         (p2 (j dir "app-two"))
+         (_w (progn (write-root p2
+                                (manifest "my-app" "samelib" "io"
+                                  (cat "  (toolchain (version "
+                                       (qs (c-version ctx)) "))\n"
+                                       (deps-clause (list (dpath "a-lib" "../a" ""))))))
+                    (wf (j p2 "lib/samelib.aln") (mod-src "samelib" "1")))))
+    (first-bad
+      (list (err-has "two packages, one namespace" (lock ctx p1) (list "samelib"))
+            (err-has "root namespace collision" (lock ctx p2) (list "samelib"))
+            (ck (and (sh/dir-p a) (sh/dir-p b)) "fixtures vanished")))))
+
+;; Checks that a module outside the declared namespace names the module at fault.
+(def- t-module-outside-namespace ((ctx (vec any)) (dir str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (let* ((dep (j dir "dep"))
+         (_p (progn (simple-pkg dep "thing-lib" "thinglib" "none" "")
+                    (wf (j dep "lib/escapelib.aln") (mod-src "escapelib" "1"))))
+         (proj (app-with-path ctx (j dir "app") "thing-lib" "../dep")))
+    (err-has "module outside namespace" (lock ctx proj) (list "escapelib" "thinglib"))))
+
+;; Checks module path components: hyphens, uppercase, and leading digits are errors.
+(def- t-invalid-module-components ((ctx (vec any)) (dir str)) -> str
+    (!io !fs-ro !fs !exec !try)
+  (let* ((cases (list (vec "one" "lib/thinglib/bad-name.aln")
+                      (vec "two" "lib/thinglib/Badname.aln")
+                      (vec "three" "lib/thinglib/2bad.aln"))))
+    (invalid-module-cases ctx dir cases)))
+
+;; Runs the invalid-module subcases, each in its own package and project.
+(def- invalid-module-cases ((ctx (vec any)) (dir str) (cases (list any))) -> str
+    (!io !fs-ro !fs !exec !try)
+  (if (null cases) ""
+    (let* ((label (at (car cases) 0))
+           (dep (j dir (cat "dep-" label)))
+           (_p (progn (simple-pkg dep "thing-lib" "thinglib" "none" "")
+                      (wf (j dep (at (car cases) 1)) (mod-src "thinglib.bad" "1"))))
+           (proj (app-with-path ctx (j dir (cat "app-" label)) "thing-lib"
+                                (cat "../dep-" label)))
+           (bad (err-ck (cat "invalid module component " label) (lock ctx proj))))
+      (if (empty-p bad) (invalid-module-cases ctx dir (cdr cases)) bad))))
+
+;; Checks that a package cannot reuse a standard library top-level name.
+(def- t-stdlib-collision ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (simple-pkg (j dir "dep") "str-lib" "str" "none" ""))
+         (proj (app-with-path ctx (j dir "app") "str-lib" "../dep")))
+    (first-bad
+      (list (err-has "stdlib namespace" (lock ctx proj) (list "str"))
+            (ck (sh/dir-p dep) "fixture vanished")))))
+
+;; Checks standard-library discovery beside the compiler when --stdlib is absent.
+(def- t-stdlib-discovery ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (simple-pkg (j dir "dep") "str-lib" "str" "none" ""))
+         (proj (app-with-path ctx (j dir "app") "str-lib" "../dep"))
+         (r (deps ctx (list "lock" "--project" proj "--alien" (c-alien ctx)))))
+    (first-bad
+      (list (err-has "discovered stdlib still collides" r (list "str"))
+            (ck (sh/dir-p dep) "fixture vanished")))))
+
+;; Checks that a compiler with no library beside it produces an explicit skip notice.
+(def- t-stdlib-skip-notice ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (simple-pkg (j dir "dep") "thing-lib" "thinglib" "none" ""))
+         (proj (app-with-path ctx (j dir "app") "thing-lib" "../dep"))
+         (r (lock ctx proj))
+         (fake (j dir "tool/bin/alien"))
+         (_c (progn (mk (sh/dirname fake))
+                    (x! "copy compiler" (list "cp" "--" (c-alien ctx) fake))))
+         (dirs (deps-env ctx (list (cons "ALIEN_BIN" fake))
+                         (list "lib-dirs" "--project" proj "--alien" fake))))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "lib-dirs without a stdlib" dirs)
+            (ck (has-any-p (cat (at dirs 1) (at dirs 2))
+                           (list "skipped" "skip" "no standard library"))
+                (cat "no skip notice when the stdlib is missing: " (show dirs)))
+            (ck (sh/dir-p dep) "fixture vanished")))))
+
+;; Checks the entry-directory shadow that namespace uniqueness cannot see.
+(def- t-entry-shadow ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (simple-pkg (j dir "dep") "thing-lib" "thinglib" "none" ""))
+         (proj (app-with-path ctx (j dir "app") "thing-lib" "../dep"))
+         (r (lock ctx proj))
+         (main (wf (j proj "app/main.aln")
+                   ";;; Fixture entry.\n;; Entry.\n(def xa-cli-main () -> i64 !io 0)\n"))
+         (_s (wf (j proj "app/thinglib.aln") (mod-src "thinglib" "9")))
+         (plain (d ctx (list "lib-dirs") proj nil))
+         (guarded (d ctx (list "lib-dirs") proj (list "--entry" main))))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "lib-dirs without --entry" plain)
+            (err-has "entry shadow" guarded (list "thinglib"))
+            (ck (sh/dir-p dep) "fixture vanished")))))
+
+;; Builds a Git package with one planted raw tree entry and locks it, returning the result.
+(def- planted-tree-result ((ctx (vec any)) (dir str) (mode str) (content str)
+                           (path str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let* ((repo (j dir "repo"))
+         (_i (git-init ctx repo))
+         (_p (simple-pkg repo "tree-lib" "treelib" "none" ""))
+         (_a (git ctx repo (list "add" "-A" ".")))
+         (oid (if (equal mode "160000")
+                "0123456789abcdef0123456789abcdef01234567"
+                (git-blob ctx repo content)))
+         (_e (git-plant ctx repo mode oid path))
+         (_c (git-commit-index ctx repo "planted tree"))
+         (_t (git ctx repo (list "tag" "v0.1.0")))
+         (proj (app-with-git ctx (j dir "app") "tree-lib" (file-url repo))))
+    (lock ctx proj)))
+
+;; Checks paths that collide after ASCII case folding, planted through the index.
+(def- t-case-collision ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (j dir "repo"))
+         (_i (git-init ctx repo))
+         (_p (simple-pkg repo "tree-lib" "treelib" "none" ""))
+         (_a (git ctx repo (list "add" "-A" ".")))
+         (oid (git-blob ctx repo "same bytes, different case\n"))
+         (_x (git-plant ctx repo "100644" oid "Data/notes.txt"))
+         (_y (git-plant ctx repo "100644" oid "data/notes.txt"))
+         (_c (git-commit-index ctx repo "case collision"))
+         (_t (git ctx repo (list "tag" "v0.1.0")))
+         (proj (app-with-git ctx (j dir "app") "tree-lib" (file-url repo)))
+         (r (lock ctx proj)))
+    (first-bad
+      (list (err-ck "case collision" r)
+            (ck (has-any-p (at r 2) (list "notes.txt" "case"))
+                (cat "case error names no path: " (show r)))))))
+
+;; Checks that a symlink anywhere in a Git tree is rejected with its path.
+(def- t-symlink-git-tree ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (err-has "symlink in tree"
+           (planted-tree-result ctx dir "120000" "lib/treelib.aln" "docs/link.aln")
+           (list "docs/link.aln")))
+
+;; Checks that a submodule entry is rejected rather than followed or skipped.
+(def- t-submodule-git-tree ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (err-has "submodule in tree"
+           (planted-tree-result ctx dir "160000" "" "vendor/sub")
+           (list "vendor/sub")))
+
+;; Checks unportable tree paths: reserved names, trailing dots, and long components.
+(def- t-hostile-tree-paths ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (hostile-path-cases ctx dir
+                      (list (vec "reserved" "data/CON.txt")
+                            (vec "trailing-dot" "data/name.")
+                            (vec "backslash" "data/a\\b.txt")
+                            (vec "colon" "data/a:b.txt")
+                            (vec "non-ascii"
+                                 (cat "data/caf" (s/hex-to-bytes "c3a9") ".txt"))
+                            (vec "long-component"
+                                 (cat "data/" (s/repeat "x" 101) ".txt")))))
+
+;; Runs the hostile-path subcases, each with its own repository.
+(def- hostile-path-cases ((ctx (vec any)) (dir str) (cases (list any))) -> str
+    (!io !fs-ro !fs !exec !try)
+  (if (null cases) ""
+    (let* ((label (at (car cases) 0))
+           (r (planted-tree-result ctx (j dir label) "100644" "x\n"
+                                   (at (car cases) 1)))
+           (bad (err-ck (cat "hostile tree path " label) r)))
+      (if (empty-p bad) (hostile-path-cases ctx dir (cdr cases)) bad))))
+
+;; Checks symlinks and special files in a path dependency.
+(def- t-path-symlink-special ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((a (j dir "a"))
+         (_p (progn (simple-pkg a "thing-lib" "thinglib" "none" "")
+                    (symlink! "lib/thinglib.aln" (j a "docs/link.aln"))))
+         (b (j dir "b"))
+         (_q (progn (simple-pkg b "thing-lib" "thinglib" "none" "")
+                    (x! "make fifo" (list "mkfifo" (j b "pipe")))))
+         (p1 (app-with-path ctx (j dir "app-one") "thing-lib" "../a"))
+         (p2 (app-with-path ctx (j dir "app-two") "thing-lib" "../b")))
+    (first-bad
+      (list (err-has "symlink in a path package" (lock ctx p1) (list "link.aln"))
+            (err-ck "fifo in a path package" (lock ctx p2))))))
+
+;; Checks the per-file tree limit from the format, with a file just past it.
+(def- t-tree-size-limit ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dep (j dir "dep"))
+         (_p (progn (simple-pkg dep "big-lib" "biglib" "none" "")
+                    (mk (j dep "data"))
+                    (x! "make a large file"
+                        (list "dd" "if=/dev/zero" (cat "of=" (j dep "data/big.bin"))
+                              "bs=1048576" "count=65"))))
+         (proj (app-with-path ctx (j dir "app") "big-lib" "../dep")))
+    (err-has "oversized file" (lock ctx proj) (list "big.bin"))))
+
+;; Locks a path package whose manifest text the caller bent, returning the result.
+(def- bent-manifest-result ((ctx (vec any)) (dir str) (text str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+  (let* ((dep (j dir "dep"))
+         (_p (progn (simple-pkg dep "thing-lib" "thinglib" "none" "")
+                    (wf (j dep "alien.sexp") text)))
+         (proj (app-with-path ctx (j dir "app") "thing-lib" "../dep")))
+    (lock ctx proj)))
+
+;; Checks containment for every in-package path field, plus a hostile subdir.
+(def- t-traversal-fields ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((base (manifest "thing-lib" "thinglib" "none" ""))
+         (cases (list (vec "lib-dotdot" (s/replace-all base "(lib \"lib\")" "(lib \"../outside\")"))
+                      (vec "lib-absolute" (s/replace-all base "(lib \"lib\")" "(lib \"/tmp/outside\")"))
+                      (vec "license-dotdot"
+                           (s/replace-all base "\"LICENSE\"" "\"../LICENSE\""))
+                      (vec "generated-dotdot"
+                           (manifest "thing-lib" "thinglib" "none"
+                                     "  (generated \"../tables.aln\")\n"))))
+         (bent (bent-cases ctx dir cases))
+         (repo (git-pkg ctx (j dir "repo") "thing-lib" "thinglib" "none" "" "v0.1.0"))
+         (proj (write-root (j dir "app-subdir")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dgit "thing-lib" (file-url (at repo 0)) "ref"
+                                            "v0.1.0" "" "../escape"))))))
+         (sub (lock ctx proj)))
+    (first-bad (list bent (err-ck "subdir escaping the repository" sub)))))
+
+;; Runs bent-manifest subcases that must all fail.
+(def- bent-cases ((ctx (vec any)) (dir str) (cases (list any))) -> str
+    (!io !fs-ro !fs !exec !try)
+  (if (null cases) ""
+    (let* ((label (at (car cases) 0))
+           (r (bent-manifest-result ctx (j dir label) (at (car cases) 1)))
+           (bad (err-ck label r)))
+      (if (empty-p bad) (bent-cases ctx dir (cdr cases)) bad))))
+
+;; Checks that listed license and generated files must exist, and may exist.
+(def- t-missing-listed-files ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((base (manifest "thing-lib" "thinglib" "none" ""))
+         (no-license (bent-manifest-result
+                       ctx (j dir "one")
+                       (s/replace-all base "\"LICENSE\"" "\"LICENSE-MISSING\"")))
+         (no-generated (bent-manifest-result
+                         ctx (j dir "two")
+                         (manifest "thing-lib" "thinglib" "none"
+                                   "  (generated \"lib/thinglib/tables.aln\")\n")))
+         (dep (j dir "three/dep"))
+         (_p (progn (simple-pkg dep "thing-lib" "thinglib" "none"
+                                "  (generated \"lib/thinglib/tables.aln\")\n")
+                    (wf (j dep "lib/thinglib/tables.aln") (mod-src "thinglib.tables" "1"))))
+         (proj (app-with-path ctx (j dir "three/app") "thing-lib" "../dep")))
+    (first-bad
+      (list (err-ck "missing license file" no-license)
+            (err-ck "missing generated file" no-generated)
+            (ok-ck "committed generated file" (lock ctx proj))))))
+
+;; Checks that a dependency must expose modules in a namespace, unlike a root.
+(def- t-dep-without-modules ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((a (j dir "a"))
+         (_p (progn (wf (j a "alien.sexp") (manifest "thing-lib" "" "none" ""))
+                    (write-license a)))
+         (b (j dir "b"))
+         (_q (progn (simple-pkg b "thing-lib" "thinglib" "none" "")
+                    (x! "remove module" (list "rm" "--" (j b "lib/thinglib.aln")))))
+         (p1 (app-with-path ctx (j dir "app-one") "thing-lib" "../a"))
+         (p2 (app-with-path ctx (j dir "app-two") "thing-lib" "../b")))
+    (first-bad
+      (list (err-ck "dependency without a namespace" (lock ctx p1))
+            (err-ck "dependency without modules" (lock ctx p2))))))
+
+;; ---------------------------------------------------------------------------
+;; Hostile manifests, missing packages, and the official side repository
+;; ---------------------------------------------------------------------------
+
+;; Locks a root whose manifest text is given raw, returning the result.
+(def- raw-root-result ((ctx (vec any)) (dir str) (text str)) -> (vec any)
+    (!io !fs-ro !fs !exec !try)
+  (lock ctx (write-root (j dir "app") text)))
+
+;; Runs raw-manifest subcases that must all fail with the contract's error shape.
+(def- raw-cases ((ctx (vec any)) (dir str) (cases (list any))) -> str
+    (!io !fs-ro !fs !exec !try)
+  (if (null cases) ""
+    (let* ((label (at (car cases) 0))
+           (r (raw-root-result ctx (j dir label) (at (car cases) 1)))
+           (bad (err-ck label r)))
+      (if (empty-p bad) (raw-cases ctx dir (cdr cases)) bad))))
+
+;; Wraps one raw dependency requirement in an otherwise sound root manifest.
+(def- root-with-raw-dep ((ctx (vec any)) (req str)) -> str
+  (root-manifest ctx "my-app" (cat "  (deps\n    " req "\n  )\n")))
+
+;; Checks the URL allowlist: transports, dashes, and embedded credentials all fail.
+(def- t-hostile-urls ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let ((urls (list (vec "ext" "ext::echo fixture")
+                    (vec "fd" "fd::17")
+                    (vec "dash" "-oProxyCommand=echo")
+                    (vec "userinfo" "https://fake-user:fake-password@deps.example.invalid/x")
+                    (vec "git-scheme" "git://deps.example.invalid/x")
+                    (vec "http" "http://deps.example.invalid/x"))))
+    (url-cases ctx dir urls)))
+
+;; Runs the hostile-URL subcases.
+(def- url-cases ((ctx (vec any)) (dir str) (cases (list any))) -> str
+    (!io !fs-ro !fs !exec !try)
+  (if (null cases) ""
+    (let* ((label (at (car cases) 0))
+           (text (root-with-raw-dep ctx
+                   (cat "(thing-lib (git " (qs (at (car cases) 1)) ") (ref \"v1\"))")))
+           (bad (err-ck (cat "hostile URL " label)
+                        (raw-root-result ctx (j dir label) text))))
+      (if (empty-p bad) (url-cases ctx dir (cdr cases)) bad))))
+
+;; Checks ref and revision validation against a repository that really exists.
+(def- t-hostile-refs ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (git-pkg ctx (j dir "repo") "thing-lib" "thinglib" "none" "" "v0.1.0"))
+         (url (file-url (at repo 0)))
+         (bad-refs (list (vec "ref-dotdot" "ref" "../x")
+                         (vec "ref-inner-dotdot" "ref" "a..b")
+                         (vec "ref-dash" "ref" "-x")
+                         (vec "ref-colon" "ref" "a:b")
+                         (vec "ref-slash" "ref" "/x")
+                         (vec "rev-short" "rev" "0123456789abcdef")
+                         (vec "rev-long" "rev" (s/repeat "ab" 32))
+                         (vec "rev-not-hex" "rev" (s/repeat "z" 40)))))
+    (ref-cases ctx dir url bad-refs)))
+
+;; Runs the hostile ref and revision subcases.
+(def- ref-cases ((ctx (vec any)) (dir str) (url str) (cases (list any))) -> str
+    (!io !fs-ro !fs !exec !try)
+  (if (null cases) ""
+    (let* ((label (at (car cases) 0))
+           (text (root-with-raw-dep ctx
+                   (cat "(thing-lib (git " (qs url) ") (" (at (car cases) 1)
+                        " " (qs (at (car cases) 2)) "))")))
+           (bad (err-ck label (raw-root-result ctx (j dir label) text))))
+      (if (empty-p bad) (ref-cases ctx dir url (cdr cases)) bad))))
+
+;; Checks strict manifest shape: unknown and duplicate fields, limits, and sources.
+(def- t-hostile-manifest-shape ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((sound (root-manifest ctx "my-app" ""))
+         (deep (cat "(alien-package (format 1) (name my-app) (version \"0.1.0\")"
+                    " (license \"MIT\") (caps "
+                    (s/repeat "(" 40) "none" (s/repeat ")" 40) "))\n"))
+         (cases
+           (list
+             (vec "unknown-field" (root-manifest ctx "my-app" "  (bogus 1)\n"))
+             (vec "duplicate-field"
+                  (s/replace-all sound "(caps io)\n" "(caps io)\n  (caps none)\n"))
+             (vec "format-two" (s/replace-all sound "(format 1)" "(format 2)"))
+             (vec "deep-nesting" deep)
+             (vec "oversized" (cat "; " (s/repeat "x" 300000) "\n" sound))
+             (vec "unknown-cap" (s/replace-all sound "(caps io)" "(caps teleport)"))
+             (vec "none-plus-cap" (s/replace-all sound "(caps io)" "(caps none io)"))
+             (vec "bad-name" (s/replace-all sound "(name my-app)" "(name My_App)"))
+             (vec "bad-version" (s/replace-all sound "\"0.1.0\"" "\"v1\""))
+             (vec "trailing-junk" (cat sound "(evil)\n"))
+             (vec "duplicate-dep"
+                  (root-manifest ctx "my-app"
+                    (deps-clause (list (dpath "thing-lib" "../a" "")
+                                       (dpath "thing-lib" "../b" "")))))
+             (vec "two-sources"
+                  (root-with-raw-dep ctx
+                    "(thing-lib (path \"../a\") (git \"file:///nope\") (ref \"v1\"))"))
+             (vec "no-source" (root-with-raw-dep ctx "(thing-lib (max-caps io))"))
+             (vec "ref-and-rev"
+                  (root-with-raw-dep ctx
+                    (cat "(thing-lib (git \"file:///nope\") (ref \"v1\") (rev \""
+                         (s/repeat "ab" 20) "\"))")))
+             (vec "neither-ref-nor-rev"
+                  (root-with-raw-dep ctx "(thing-lib (git \"file:///nope\"))"))
+             (vec "unknown-dep-field"
+                  (root-with-raw-dep ctx "(thing-lib (path \"../a\") (bogus 1))")))))
+    (first-bad (list (ok-ck "sound baseline" (raw-root-result ctx (j dir "sound") sound))
+                     (raw-cases ctx dir cases)))))
+
+;; Checks that a repository cannot quietly become a different package.
+(def- t-wrong-package-name ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (git-pkg ctx (j dir "repo") "other-lib" "otherlib" "none" "" "v0.1.0"))
+         (proj (app-with-git ctx (j dir "app") "thing-lib" (file-url (at repo 0)))))
+    (err-has "wrong package name" (lock ctx proj) (list "thing-lib" "other-lib"))))
+
+;; Checks that a missing path, repository, and ref stay three distinct errors.
+(def- t-missing-distinct ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (git-pkg ctx (j dir "repo") "thing-lib" "thinglib" "none" "" "v0.1.0"))
+         (p1 (app-with-path ctx (j dir "app-one") "thing-lib" "../nope-lib"))
+         (p2 (app-with-git ctx (j dir "app-two") "thing-lib"
+                           (file-url (j dir "nope-repo"))))
+         (p3 (write-root (j dir "app-three")
+               (root-manifest ctx "my-app"
+                 (deps-clause (list (dref "thing-lib" (file-url (at repo 0))
+                                          "v9.9.9" ""))))))
+         (r1 (lock ctx p1)) (r2 (lock ctx p2)) (r3 (lock ctx p3)))
+    (first-bad
+      (list (err-has "missing path" r1 (list "nope-lib"))
+            (err-has "missing repository" r2 (list "nope-repo"))
+            (err-has "missing ref" r3 (list "v9.9.9"))
+            (ck (and (not (equal (at r1 2) (at r2 2)))
+                     (not (equal (at r1 2) (at r3 2)))
+                     (not (equal (at r2 2) (at r3 2))))
+                "missing path, repository, and ref share an error message")))))
+
+;; Checks that global Git config and inherited GIT variables cannot redirect a fetch.
+(def- t-git-config-scrubbed ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((good (git-pkg ctx (j dir "good") "thing-lib" "thinglib" "none" "" "v0.1.0"))
+         (evil (j dir "evil"))
+         (_e (progn (git-init ctx evil)
+                    (simple-pkg-v evil "thing-lib" "thinglib" "0.9.0" "none" "" "9")
+                    (git-commit ctx evil "redirect target")
+                    (git ctx evil (list "tag" "v0.1.0"))))
+         (home (j dir "home"))
+         (_c (wf (j home ".gitconfig")
+                 (cat "[url \"file://" evil "\"]\n"
+                      "\tinsteadOf = file://" (at good 0) "\n")))
+         (proj (app-with-git ctx (j dir "app") "thing-lib" (file-url (at good 0))))
+         (r (d-env ctx (list (cons "HOME" home)) (list "lock") proj nil))
+         (p2 (app-with-git ctx (j dir "app-two") "thing-lib" (file-url (at good 0))))
+         (r2 (d-env ctx (list (cons "GIT_DIR" (j dir "nope/.git"))
+                              (cons "GIT_WORK_TREE" (j dir "nope"))
+                              (cons "GIT_CONFIG_COUNT" "1"))
+                    (list "lock") p2 nil)))
+    (first-bad
+      (list (ok-ck "lock past a hostile gitconfig" r)
+            (eq-ck "fetch was not redirected" (pkg-commit (lock-text proj) "thing-lib")
+                   (at good 1))
+            (ok-ck "lock past inherited GIT variables" r2)))))
+
+;; Checks that locking, fetching, and checking never run package code or hooks.
+(def- t-no-install-script ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((repo (j dir "repo"))
+         (marker (j dir "PWNED"))
+         (script (cat "#!/bin/sh\ntouch '" marker "'\n"))
+         (_i (git-init ctx repo))
+         (_p (simple-pkg repo "scripty-lib" "scriptylib" "none" ""))
+         (_s (progn (chmod-x (wf (j repo "install.sh") script))
+                    (chmod-x (wf (j repo "hooks/post-checkout") script))
+                    (wf (j repo "Makefile") (cat "all:\n\ttouch " marker "\n"))))
+         (_c (git-commit ctx repo "package with scripts"))
+         (_t (git ctx repo (list "tag" "v0.1.0")))
+         (proj (app-with-git ctx (j dir "app") "scripty-lib" (file-url repo)))
+         (r (lock ctx proj))
+         (f (d ctx (list "fetch") proj (list "--cache" (j dir "fresh"))))
+         (c (d ctx (list "check") proj nil)))
+    (first-bad
+      (list (ok-ck "lock" r) (ok-ck "fetch" f) (ok-ck "check" c)
+            (ck (not (sh/exists-p marker)) "a package script or hook ran")))))
+
+;; Proves the official side-repository path: an ALIEN_REV pin, a namespace the
+;; checker refuses, the move that fixes it, and a consumer at the end.
+(def- t-official-side-repo ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((rev "0123456789abcdef0123456789abcdef01234567")
+         (repo (j dir "alien-harness"))
+         (_w (progn
+               (wf (j repo "ALIEN_REV") (cat rev "\n"))
+               (wf (j repo "Makefile")
+                   "ALIEN_DIR ?= ../alien\n# CI checks Alien out at the pin.\n")
+               (wf (j repo "alien.sexp")
+                   (manifest "alien-harness" "harnesslib" "io"
+                     (cat "  (toolchain (version " (qs (c-version ctx)) ")"
+                          " (rev " (qs rev) "))\n")))
+               (write-license repo)
+               (wf (j repo "lib/runner.aln") (mod-src "runner" "1"))
+               (wf (j repo "lib/scheduler.aln") (mod-src "scheduler" "1"))))
+         (before (lock ctx repo))
+         (_m (progn (wf (j repo "lib/harnesslib.aln") (mod-src "harnesslib" "1"))
+                    (wf (j repo "lib/harnesslib/runner.aln") (mod-src "harnesslib.runner" "1"))
+                    (wf (j repo "lib/harnesslib/scheduler.aln")
+                        (mod-src "harnesslib.scheduler" "1"))
+                    (x! "drop old modules" (list "rm" "--" (j repo "lib/runner.aln")
+                                                  (j repo "lib/scheduler.aln")))))
+         (after (lock ctx repo))
+         (pinned (deps ctx (list "toolchain-rev" "--project" repo)))
+         (checked (d ctx (list "check") repo nil))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app"
+                   (deps-clause (list (dpath "alien-harness" "../alien-harness" "io"))))))
+         (consumer (lock ctx proj))
+         (bare (write-root (j dir "bare") (root-manifest ctx "my-app" "")))
+         (no-rev (deps ctx (list "toolchain-rev" "--project" bare))))
+    (first-bad
+      (list (err-has "modules outside one namespace" before
+                     (list "runner" "scheduler" "harnesslib"))
+            (ok-ck "lock after the namespace move" after)
+            (ok-ck "toolchain-rev" pinned)
+            (eq-ck "toolchain pin agrees with ALIEN_REV"
+                   (s/trim (at pinned 1)) (s/trim (rf (j repo "ALIEN_REV"))))
+            (has-ck "lockfile records the pin" (lock-text repo) rev)
+            (ok-ck "check the side repository" checked)
+            (ok-ck "a consumer can now depend on it" consumer)
+            (err-ck "toolchain-rev with no revision" no-rev)))))
+
+;; ---------------------------------------------------------------------------
+;; Registry, toolchain resolution, and the runner
+;; ---------------------------------------------------------------------------
+
+;; Every test in the suite, by name, in the order they should run.
+(def- all-tests () -> (list str)
+  (list
+    "help-version-usage"
+    "locked-commands-require-lock"
+    "end-to-end-pilot-git-and-path"
+    "lock-byte-stable"
+    "content-hash-canonical"
+    "binary-and-executable-tree"
+    "git-subdir-package"
+    "annotated-tag-wins-over-branch"
+    "rev-pin-never-moves"
+    "cache-location-env-and-flag"
+    "lib-dirs-order-and-shell"
+    "caps-union"
+    "offline-warm-cache-rebuild"
+    "offline-mirror-rematerialize"
+    "offline-cache-miss"
+    "corrupt-cache-flipped-byte"
+    "corrupt-cache-extra-and-missing"
+    "corrupt-cache-tampered-index"
+    "staging-dir-ignored"
+    "cache-symlink-rejected"
+    "path-dep-drift"
+    "path-exclusions"
+    "rewritten-history"
+    "manifest-drift-locked"
+    "conflict-diamond-and-override"
+    "identical-diamond-caps-intersection"
+    "override-limits"
+    "cycles-self-root"
+    "transitive-local-source-rejected"
+    "dep-toolchain-and-overrides-ignored"
+    "update-ref-move-report"
+    "update-single-package"
+    "update-caps-increase-blocked"
+    "lock-add-remove-graph-report"
+    "caps-exceeds-grant"
+    "check-catches-undeclared-fs-ro"
+    "check-macro-caveat"
+    "check-private-unreachable-caveat"
+    "check-root"
+    "check-transitive-effects"
+    "version-constraint-fails"
+    "duplicate-namespace"
+    "module-outside-namespace"
+    "invalid-module-components"
+    "stdlib-namespace-collision"
+    "stdlib-discovery"
+    "stdlib-skip-notice"
+    "entry-dir-shadow"
+    "case-collision-tree"
+    "symlink-git-tree"
+    "submodule-git-tree"
+    "hostile-tree-paths"
+    "path-symlink-and-special"
+    "tree-size-limit"
+    "traversal-manifest-fields"
+    "missing-license-and-generated"
+    "dep-without-namespace-or-modules"
+    "hostile-urls"
+    "hostile-refs-and-revs"
+    "hostile-manifest-shape"
+    "wrong-package-name"
+    "missing-path-repo-ref-distinct"
+    "git-config-and-env-scrubbed"
+    "no-install-script-runs"
+    "official-side-repository"))
+
+;; Dispatches one test by name, since effectful functions cannot sit in a table.
+(def- run-one ((ctx (vec any)) (name str) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (cond
+      ((equal name "help-version-usage") (t-help-version-usage ctx dir))
+      ((equal name "locked-commands-require-lock") (t-locked-commands-require-lock ctx dir))
+      ((equal name "end-to-end-pilot-git-and-path") (t-end-to-end-pilot ctx dir))
+      ((equal name "lock-byte-stable") (t-lock-byte-stable ctx dir))
+      ((equal name "content-hash-canonical") (t-content-hash-canonical ctx dir))
+      ((equal name "binary-and-executable-tree") (t-binary-and-executable ctx dir))
+      ((equal name "git-subdir-package") (t-git-subdir ctx dir))
+      ((equal name "annotated-tag-wins-over-branch") (t-annotated-tag-wins ctx dir))
+      ((equal name "rev-pin-never-moves") (t-rev-pin-never-moves ctx dir))
+      ((equal name "cache-location-env-and-flag") (t-cache-location ctx dir))
+      ((equal name "lib-dirs-order-and-shell") (t-lib-dirs-order-and-shell ctx dir))
+      ((equal name "caps-union") (t-caps-union ctx dir))
+      ((equal name "offline-warm-cache-rebuild") (t-offline-warm-cache ctx dir))
+      ((equal name "offline-mirror-rematerialize") (t-offline-mirror ctx dir))
+      ((equal name "offline-cache-miss") (t-offline-cache-miss ctx dir))
+      ((equal name "corrupt-cache-flipped-byte") (t-corrupt-cache-byte ctx dir))
+      ((equal name "corrupt-cache-extra-and-missing") (t-corrupt-cache-extra-missing ctx dir))
+      ((equal name "corrupt-cache-tampered-index") (t-corrupt-cache-index ctx dir))
+      ((equal name "staging-dir-ignored") (t-staging-dir-ignored ctx dir))
+      ((equal name "cache-symlink-rejected") (t-cache-symlink-rejected ctx dir))
+      ((equal name "path-dep-drift") (t-path-drift ctx dir))
+      ((equal name "path-exclusions") (t-path-exclusions ctx dir))
+      ((equal name "rewritten-history") (t-rewritten-history ctx dir))
+      ((equal name "manifest-drift-locked") (t-manifest-drift ctx dir))
+      ((equal name "conflict-diamond-and-override") (t-conflict-diamond ctx dir))
+      ((equal name "identical-diamond-caps-intersection") (t-identical-diamond-caps ctx dir))
+      ((equal name "override-limits") (t-override-limits ctx dir))
+      ((equal name "cycles-self-root") (t-cycles ctx dir))
+      ((equal name "transitive-local-source-rejected") (t-transitive-local-rejected ctx dir))
+      ((equal name "dep-toolchain-and-overrides-ignored") (t-dep-toolchain-ignored ctx dir))
+      ((equal name "update-ref-move-report") (t-update-ref-move ctx dir))
+      ((equal name "update-single-package") (t-update-single ctx dir))
+      ((equal name "update-caps-increase-blocked") (t-update-caps-blocked ctx dir))
+      ((equal name "lock-add-remove-graph-report") (t-lock-add-remove ctx dir))
+      ((equal name "caps-exceeds-grant") (t-caps-exceeds-grant ctx dir))
+      ((equal name "check-catches-undeclared-fs-ro") (t-check-undeclared ctx dir))
+      ((equal name "check-macro-caveat") (t-check-macro-caveat ctx dir))
+      ((equal name "check-private-unreachable-caveat") (t-check-private-caveat ctx dir))
+      ((equal name "check-root") (t-check-root ctx dir))
+      ((equal name "check-transitive-effects") (t-check-transitive-effects ctx dir))
+      ((equal name "version-constraint-fails") (t-version-constraint ctx dir))
+      ((equal name "duplicate-namespace") (t-duplicate-namespace ctx dir))
+      ((equal name "module-outside-namespace") (t-module-outside-namespace ctx dir))
+      ((equal name "invalid-module-components") (t-invalid-module-components ctx dir))
+      ((equal name "stdlib-namespace-collision") (t-stdlib-collision ctx dir))
+      ((equal name "stdlib-discovery") (t-stdlib-discovery ctx dir))
+      ((equal name "stdlib-skip-notice") (t-stdlib-skip-notice ctx dir))
+      ((equal name "entry-dir-shadow") (t-entry-shadow ctx dir))
+      ((equal name "case-collision-tree") (t-case-collision ctx dir))
+      ((equal name "symlink-git-tree") (t-symlink-git-tree ctx dir))
+      ((equal name "submodule-git-tree") (t-submodule-git-tree ctx dir))
+      ((equal name "hostile-tree-paths") (t-hostile-tree-paths ctx dir))
+      ((equal name "path-symlink-and-special") (t-path-symlink-special ctx dir))
+      ((equal name "tree-size-limit") (t-tree-size-limit ctx dir))
+      ((equal name "traversal-manifest-fields") (t-traversal-fields ctx dir))
+      ((equal name "missing-license-and-generated") (t-missing-listed-files ctx dir))
+      ((equal name "dep-without-namespace-or-modules") (t-dep-without-modules ctx dir))
+      ((equal name "hostile-urls") (t-hostile-urls ctx dir))
+      ((equal name "hostile-refs-and-revs") (t-hostile-refs ctx dir))
+      ((equal name "hostile-manifest-shape") (t-hostile-manifest-shape ctx dir))
+      ((equal name "wrong-package-name") (t-wrong-package-name ctx dir))
+      ((equal name "missing-path-repo-ref-distinct") (t-missing-distinct ctx dir))
+      ((equal name "git-config-and-env-scrubbed") (t-git-config-scrubbed ctx dir))
+      ((equal name "no-install-script-runs") (t-no-install-script ctx dir))
+      ((equal name "official-side-repository") (t-official-side-repo ctx dir))
+      (t (cat "no such test: " name))))
+
+;; Usage text, including the environment contract a Makefile has to wire.
+(def- usage () -> str
+  (cat "usage: run_tests.aln [--only SUBSTRING] [--keep]\n"
+       "                     [--alien-run PATH] [--alien PATH] [--lib DIR] [--cli PATH]\n"
+       "Environment: ALIEN_RUN, ALIEN_BIN (the alien compiler), ALIEN_LIB,\n"
+       "ALIEN_DEPS_CLI, or ALIEN_DIR (default ../alien, with build/ or bin/\n"
+       "binaries and lib/ beside them)."))
+
+;; Parses harness arguments into #(only keep cli run alien lib error).
+(def- parse-args ((argv (list str)) (only str) (keep bool) (cli str) (run str)
+                  (alien str) (lib str)) -> (vec any)
+  (if (null argv) (vec only keep cli run alien lib "")
+    (let ((a (car argv)) (rest (cdr argv)))
+      (cond
+        ((equal a "--keep") (parse-args rest only t cli run alien lib))
+        ((or (equal a "--help") (equal a "-h")) (vec only keep cli run alien lib "help"))
+        ((and (in-list-p a (list "--only" "--cli" "--alien-run" "--alien" "--lib"))
+              (null rest))
+         (vec only keep cli run alien lib (cat "missing value for " a)))
+        ((equal a "--only")
+         (parse-args (cdr rest) (car rest) keep cli run alien lib))
+        ((equal a "--cli")
+         (parse-args (cdr rest) only keep (car rest) run alien lib))
+        ((equal a "--alien-run")
+         (parse-args (cdr rest) only keep cli (car rest) alien lib))
+        ((equal a "--alien")
+         (parse-args (cdr rest) only keep cli run (car rest) lib))
+        ((equal a "--lib")
+         (parse-args (cdr rest) only keep cli run alien (car rest)))
+        (t (vec only keep cli run alien lib (cat "unknown argument: " a)))))))
+
+;; Reads one environment variable, treating unset and empty alike.
+(def- env-or-empty ((name str)) -> str (!io !fs-ro !fs !exec !try)
+  (let ((v (sh/getenv-or name ""))) (if (null v) "" v)))
+
+;; Locates a program on PATH, or "" when it is not there.
+(def- which-or-empty ((name str)) -> str (!io !fs-ro !fs !exec !try)
+  (let ((v (sh/which name))) (if (null v) "" v)))
+
+;; Makes a path absolute and normalized, so fixtures never depend on the caller's cwd.
+(def- abs ((path str)) -> str (!io !fs-ro !fs !exec !try)
+  (let ((v (sh/abs-path path))) (if (null v) path v)))
+
+;; Returns the first candidate that exists, else the final candidate for the error message.
+(def- pick-existing ((candidates (list str))) -> str (!io !fs-ro !fs !exec !try)
+  (cond ((null candidates) "")
+        ((and (not (empty-p (car candidates))) (sh/exists-p (car candidates)))
+         (car candidates))
+        ((null (cdr candidates)) (car candidates))
+        (t (pick-existing (cdr candidates)))))
+
+;; Chooses a toolchain piece: an explicit setting wins outright, defaults get probed.
+(def- choose ((explicit str) (env-name str) (candidates (list str))) -> str
+    (!io !fs-ro !fs !exec !try)
+  (let* ((first (env-or-empty env-name))
+         (from-env (if (and (empty-p first) (equal env-name "ALIEN_LIB"))
+                     (env-or-empty "ALIEN_LIB_DIR")
+                     first)))
+    (cond ((not (empty-p explicit)) (abs explicit))
+          ((not (empty-p from-env)) (abs from-env))
+          (t (pick-existing candidates)))))
+
+;; Candidate locations for one binary in an Alien checkout or installed toolchain.
+(def- bin-candidates ((alien-dir str) (prog str)) -> (list str) (!io !fs-ro !fs !exec !try)
+  (list (j alien-dir (cat "build/" prog))
+        (j alien-dir (cat "bin/" prog))
+        (j alien-dir prog)
+        (which-or-empty prog)
+        (j alien-dir (cat "build/" prog))))
+
+;; Extracts digits and dots starting at i, for reading a compiler version.
+(def- version-tail ((s0 str) (i i64) (n i64)) -> str
+  (if (or (fx>= i n)
+          (not (or (and (fx>= (byte s0 i) 48) (fx<= (byte s0 i) 57))
+                   (fx= (byte s0 i) 46))))
+    ""
+    (cat (sub s0 i (fx+ i 1)) (version-tail s0 (fx+ i 1) n))))
+
+;; Returns the compiler's release version, or a fixed one for a development build.
+(def- toolchain-version ((alien str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((r (x (list alien "--version")))
+         (out (at r 1))
+         (p (string-find out " v" 0))
+         (v (if (fx< p 0) "" (version-tail out (fx+ p 2) (len out)))))
+    (if (and (fx= (at r 0) 0) (fx> (len v) 0) (s/contains v ".")) v "0.1.1")))
+
+;; Resolves the toolchain into #(cli alien-run alien lib), following the header's order.
+(def- resolve-toolchain ((opts (vec any))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let* ((cwd0 (let ((v (sh/cwd))) (if (null v) "." v)))
+         (alien-dir (abs (let ((v (env-or-empty "ALIEN_DIR")))
+                           (if (empty-p v) "../alien" v))))
+         (run (choose (at opts 3) "ALIEN_RUN" (bin-candidates alien-dir "alien-run")))
+         (alien (choose (at opts 4) "ALIEN_BIN" (bin-candidates alien-dir "alien")))
+         (lib (choose (at opts 5) "ALIEN_LIB"
+                      (list (j alien-dir "lib")
+                            (j (sh/dirname (sh/dirname run)) "lib")
+                            (j (sh/dirname (sh/dirname alien)) "lib"))))
+         (cli (choose (at opts 2) "ALIEN_DEPS_CLI"
+                      (list (j cwd0 "src/alien_deps.aln")
+                            (abs (j cwd0 "../src/alien_deps.aln"))
+                            (j cwd0 "src/alien_deps.aln")))))
+    (vec cli run alien lib)))
+
+;; Returns the first toolchain problem worth refusing to start over, or "".
+(def- toolchain-problem ((tc (vec any))) -> str (!io !fs-ro !fs !exec !try)
+  (cond
+    ((not (sh/file-p (at tc 0))) (cat "CLI not found at " (at tc 0)))
+    ((not (sh/exec-p (at tc 1))) (cat "alien-run is not executable at " (at tc 1)))
+    ((not (sh/exec-p (at tc 2))) (cat "alien compiler is not executable at " (at tc 2)))
+    ((not (sh/dir-p (at tc 3))) (cat "standard library not found at " (at tc 3)))
+    ((empty-p (which-or-empty "git")) "git is not on PATH")
+    (t "")))
+
+;; Creates the temporary base, its isolated homes, and the fixture URL rewrite.
+(def- make-context ((tc (vec any))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let ((base (sh/mktemp-dir "alien-deps-tests")))
+    (if (null base)
+      (error "run_tests: cannot create a temporary directory")
+      (progn
+        (mk (j base "home"))
+        (mk (j base "cases"))
+        (wf (j base "home-web/.gitconfig")
+            (cat "[url \"file://" base "/\"]\n"
+                 "\tinsteadOf = https://deps.example.invalid/\n"
+                 "[protocol \"file\"]\n"
+                 "\tallow = always\n"))
+        (vec (at tc 0) (at tc 1) (at tc 2) (at tc 3) base
+             (toolchain-version (at tc 2)) (j base "script-cache"))))))
+
+;; Runs the selected tests, printing one line each, and returns #(passed failed ran).
+(def- run-selected ((ctx (vec any)) (tests (list str)) (only str) (passed i64)
+                    (failed i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (if (null tests) (vec passed failed (fx+ passed failed))
+    (let ((name (car tests)))
+      (if (and (not (empty-p only)) (not (s/contains name only)))
+        (run-selected ctx (cdr tests) only passed failed)
+        (let* ((dir (mk (j (c-base ctx) (cat "cases/" name))))
+               (r (xa-try (lambda () (run-one ctx name dir))))
+               (bad (cond ((not (eq (at r 0) 'ok))
+                           (cat "harness or fixture raised: " (str (at r 1))))
+                          (t (at r 1)))))
+          (if (empty-p bad)
+            (progn (print (cat "PASS " name))
+                   (run-selected ctx (cdr tests) only (fx+ passed 1) failed))
+            (progn (print (cat "FAIL " name))
+                   (print (cat "  " bad))
+                   (run-selected ctx (cdr tests) only passed (fx+ failed 1)))))))))
+
+;; Entry point: resolves the toolchain, runs the suite, and exits nonzero on failure.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((opts (parse-args (cdr (sys-argv)) "" nil "" "" "" "")))
+    (cond
+      ((equal (at opts 6) "help") (progn (print (usage)) 0))
+      ((not (empty-p (at opts 6)))
+       (progn (print-err (cat "run_tests: " (at opts 6)))
+              (print-err (usage))
+              2))
+      (t
+       (let* ((tc (resolve-toolchain opts))
+              (problem (toolchain-problem tc)))
+         (if (not (empty-p problem))
+           (progn (print-err (cat "run_tests: " problem))
+                  (print-err (usage))
+                  2)
+           (let* ((ctx (make-context tc))
+                  (result (run-selected ctx (all-tests) (at opts 0) 0 0))
+                  (passed (at result 0)) (failed (at result 1)))
+             (print (cat "alien-deps tests: " (str passed) " passed, "
+                         (str failed) " failed, " (str (at result 2)) " total"))
+             (cond
+               ((fx= (at result 2) 0)
+                (progn (print-err (cat "run_tests: --only matched no tests: " (at opts 0)))
+                       (rm-tree (c-base ctx))
+                       2))
+               ((or (at opts 1) (fx> failed 0))
+                (progn (print (cat "temporary directory kept: " (c-base ctx)))
+                       (if (fx> failed 0) 1 0)))
+               (t (progn (rm-tree (c-base ctx)) 0))))))))))
+

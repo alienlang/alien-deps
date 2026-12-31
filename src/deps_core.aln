@@ -1,0 +1,1084 @@
+;;; src/deps_core.aln -- Pure schemas, validation, capabilities, versions, paths, and hashing for alien-deps.
+;;; Everything here works on data the I/O module already read, so it compiles under --caps none and a reviewer
+;;; can check the trust rules without chasing filesystem or Git calls. Rejections raise errors that name the
+;;; package, say what was expected and what showed up, and point at the next action.
+(module deps_core
+  (export mget ms sort-by-key index-by str-in-p ascii-lower clean-diag chain-render shell-quote
+          caps-subset-p caps-union caps-intersection caps-render caps-flag caps-equal-p caps-increase-p
+          check-version-constraints version-compare parse-compiler-version
+          parse-manifest parse-lock parse-index render-lock render-index
+          source-render source-local-p source-description
+          validate-tree-entries tree-hash package-modules validate-package-files
+          check-namespaces check-module-collisions tree-path-problem hex40-p hex64-p)
+  (import str :as s)
+  (import crypto :as crypto)
+  (import deps_sexp :as x)
+
+  ;; Raises an error under a package or file label. Callers put the expectation and next action in msg.
+  (def- fail ((label str) (msg str)) -> any
+    (error (cat label ": " msg)))
+
+  ;; Gets key k from a data map, or nil when the map does not carry it.
+  (def mget ((m any) (k str)) -> any (get-or m k nil))
+
+  ;; Gets key k from a data map as a string, reading an absent key as the empty string.
+  (def ms ((m any) (k str)) -> str
+    (let ((v (get-or m k ""))) (if (stringp v) v "")))
+
+  ;; True when s0 occurs in the string list xs.
+  (def str-in-p ((s0 str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal s0 (car xs)) t) (t (str-in-p s0 (cdr xs)))))
+
+  ;; Lowercases ASCII letters in s0 from i into reversed chunks, copying ordinary runs whole.
+  (def- lower-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (lower-loop s0 (fx+ i 1) n
+                    (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  ;; Returns an ASCII-lowercased copy of s0, the case folding the collision checks use.
+  (def ascii-lower ((s0 str)) -> str (lower-loop s0 0 (len s0) (strbuf-new (len s0))))
+
+  ;; Copies at most 160 bytes of s0 for a diagnostic, replacing control and non-ASCII bytes with a question mark.
+  (def- clean-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((b (at s0 i)))
+        (clean-loop s0 (fx+ i 1) n
+                    (strbuf-push-byte! sb (if (and (fx>= b 32) (fx<= b 126)) b 63))))))
+
+  ;; Makes untrusted text safe and short enough to print in an error message.
+  (def clean-diag ((s0 str)) -> str
+    (let ((n (len s0)))
+      (cat (clean-loop s0 0 (if (fx> n 160) 160 n) (strbuf-new 160))
+           (if (fx> n 160) "..." ""))))
+
+  ;; Collects the string key k of every record in xs.
+  (def- keys-of ((xs (list any)) (k str) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (keys-of (cdr xs) k (cons (ms (car xs) k) acc))))
+
+  ;; Builds a map from key k to each record. Callers check duplicates first when duplicates are their error to name.
+  (def- index-loop ((xs (list any)) (k str) (m any)) -> any
+    (if (null xs) m (index-loop (cdr xs) k (put m (ms (car xs) k) (car xs)))))
+
+  ;; Indexes records by their string key k.
+  (def index-by ((xs (list any)) (k str)) -> any (index-loop xs k (map)))
+
+  ;; Reads records out of an index in the order of ks.
+  (def- in-key-order ((ks (list str)) (m any) (acc (list any))) -> (list any)
+    (if (null ks) (reverse acc) (in-key-order (cdr ks) m (cons (get m (car ks)) acc))))
+
+  ;; Sorts records by their unique string key k in byte order, reusing the standard library string sort.
+  (def sort-by-key ((xs (list any)) (k str)) -> (list any)
+    (in-key-order (s/sort-strings (keys-of xs k nil)) (index-by xs k) nil))
+
+  ;; Renders a requirement chain like my-app -> a -> shared for conflict and cycle errors.
+  (def chain-render ((chain (list str))) -> str (string-join chain " -> "))
+
+  ;; Single-quotes s0 for a POSIX shell line, escaping any single quote inside it.
+  (def shell-quote ((s0 str)) -> str
+    (cat "'" (s/replace-all s0 "'" "'\\''") "'"))
+
+  ;; The primitive capabilities in --caps order. Every capability list normalizes to a subset of this.
+  (def- caps-order () -> (list str)
+    (list "io" "fs-ro" "fs-rw" "net" "exec" "actors" "jit" "try" "ffi" "trace"))
+
+  ;; Names a manifest may write, including fs, which expands to both filesystem halves.
+  (def- caps-names () -> (list str) (cons "fs" (caps-order)))
+
+  ;; True when the written capability names imply primitive p, matching the compiler: fs gives both halves and fs-rw gives fs-ro.
+  (def- cap-implied-p ((names (list str)) (p str)) -> bool
+    (or (str-in-p p names)
+        (and (or (equal p "fs-ro") (equal p "fs-rw")) (str-in-p "fs" names))
+        (and (equal p "fs-ro") (str-in-p "fs-rw" names))))
+
+  ;; Picks the primitives of order that the written names imply.
+  (def- normalize-loop ((names (list str)) (order (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null order) (reverse acc))
+      ((cap-implied-p names (car order)) (normalize-loop names (cdr order) (cons (car order) acc)))
+      (t (normalize-loop names (cdr order) acc))))
+
+  ;; Normalizes written capability names to primitives in --caps order.
+  (def- caps-normalize ((names (list str))) -> (list str)
+    (normalize-loop names (caps-order) nil))
+
+  ;; True when every primitive in a also appears in b.
+  (def caps-subset-p ((a (list str)) (b (list str))) -> bool
+    (cond ((null a) t) ((str-in-p (car a) b) (caps-subset-p (cdr a) b)) (t nil)))
+
+  ;; True when two normalized capability sets are the same set.
+  (def caps-equal-p ((a (list str)) (b (list str))) -> bool
+    (and (caps-subset-p a b) (caps-subset-p b a)))
+
+  ;; True when b declares a primitive a did not, which is how an update calls out a capability increase.
+  (def caps-increase-p ((a (list str)) (b (list str))) -> bool
+    (not (caps-subset-p b a)))
+
+  ;; Picks the primitives of order present in a, in b, or in both, depending on both-p.
+  (def- caps-combine ((a (list str)) (b (list str)) (order (list str)) (both-p bool) (acc (list str))) -> (list str)
+    (if (null order) (reverse acc)
+      (let* ((p (car order))
+             (keep (if both-p (and (str-in-p p a) (str-in-p p b)) (or (str-in-p p a) (str-in-p p b)))))
+        (caps-combine a b (cdr order) both-p (if keep (cons p acc) acc)))))
+
+  ;; The union of two normalized capability sets.
+  (def caps-union ((a (list str)) (b (list str))) -> (list str)
+    (caps-combine a b (caps-order) nil nil))
+
+  ;; The intersection of two normalized capability sets, which is how grants from several consumers combine.
+  (def caps-intersection ((a (list str)) (b (list str))) -> (list str)
+    (caps-combine a b (caps-order) t nil))
+
+  ;; Renders a normalized set for a sexp field: none alone, otherwise primitives separated by spaces.
+  (def caps-render ((caps (list str))) -> str
+    (if (null caps) "none" (string-join caps " ")))
+
+  ;; Renders a normalized set in --caps spelling, comma separated or none.
+  (def caps-flag ((caps (list str))) -> str
+    (if (null caps) "none" (string-join caps ",")))
+
+  ;; True when byte b is a lowercase ASCII letter.
+  (def- lower-p ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
+
+  ;; True when byte b is an ASCII digit.
+  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True when bytes of s0 from i all satisfy the class named by kind: name, component, version, or license.
+  (def- class-loop ((s0 str) (i i64) (n i64) (kind str)) -> bool
+    (if (fx>= i n) t
+      (let* ((b (at s0 i))
+             (ok (cond
+                   ((equal kind "name") (or (lower-p b) (digit-p b) (fx= b 45)))
+                   ((equal kind "component") (or (lower-p b) (digit-p b) (fx= b 95)))
+                   ((equal kind "version") (or (digit-p b) (fx= b 46)))
+                   (t (or (and (fx>= b 65) (fx<= b 90)) (lower-p b) (digit-p b)
+                          (fx= b 32) (fx= b 46) (fx= b 43) (fx= b 45) (fx= b 40) (fx= b 41))))))
+        (and ok (class-loop s0 (fx+ i 1) n kind)))))
+
+  ;; True when s0 is a package name: lowercase letters, digits, and hyphens, starting with a letter.
+  (def- name-p ((s0 str)) -> bool
+    (and (fx> (len s0) 0) (fx<= (len s0) 100) (lower-p (at s0 0))
+         (class-loop s0 1 (len s0) "name")
+         (not (fx= (at s0 (fx- (len s0) 1)) 45))))
+
+  ;; True when s0 is one module path component: a lowercase letter, then lowercase letters, digits, or underscores.
+  (def- component-p ((s0 str)) -> bool
+    (and (fx> (len s0) 0) (fx<= (len s0) 100) (lower-p (at s0 0))
+         (class-loop s0 1 (len s0) "component")))
+
+  ;; True when every dot-separated part of a version is a short run of digits.
+  (def- version-parts-p ((parts (list str))) -> bool
+    (cond
+      ((null parts) t)
+      ((or (fx= (len (car parts)) 0) (fx> (len (car parts)) 9)) nil)
+      (t (version-parts-p (cdr parts)))))
+
+  ;; True when s0 is a version of digits and dots with no empty part.
+  (def- version-p ((s0 str)) -> bool
+    (and (fx> (len s0) 0) (fx<= (len s0) 64)
+         (class-loop s0 0 (len s0) "version")
+         (version-parts-p (s/split-char s0 46))))
+
+  ;; Reads version parts as integers.
+  (def- version-ints ((parts (list str)) (acc (list i64))) -> (list i64)
+    (if (null parts) (reverse acc) (version-ints (cdr parts) (cons (int (car parts)) acc))))
+
+  ;; Compares version integer lists part by part, treating a missing part as zero.
+  (def- version-cmp-loop ((a (list i64)) (b (list i64))) -> i64
+    (if (and (null a) (null b)) 0
+      (let ((av (if (null a) 0 (car a))) (bv (if (null b) 0 (car b))))
+        (cond
+          ((fx< av bv) -1)
+          ((fx> av bv) 1)
+          (t (version-cmp-loop (if (null a) nil (cdr a)) (if (null b) nil (cdr b))))))))
+
+  ;; Compares two digit-and-dot versions numerically, returning -1, 0, or 1.
+  (def version-compare ((a str) (b str)) -> i64
+    (version-cmp-loop (version-ints (s/split-char a 46) nil) (version-ints (s/split-char b 46) nil)))
+
+  ;; True when the comparison result c satisfies constraint operator op.
+  (def- constraint-holds-p ((op str) (c i64)) -> bool
+    (cond
+      ((equal op ">=") (fx>= c 0))
+      ((equal op "<=") (fx<= c 0))
+      ((equal op ">") (fx> c 0))
+      ((equal op "<") (fx< c 0))
+      (t (fx= c 0))))
+
+  ;; Checks each (alien ...) constraint of one package against the known toolchain version.
+  (def check-version-constraints ((label str) (constraints (list any)) (known str)) -> bool
+    (if (null constraints) t
+      (let* ((c (car constraints)) (op (ms c "op")) (want (ms c "version")))
+        (if (constraint-holds-p op (version-compare known want))
+          (check-version-constraints label (cdr constraints) known)
+          (fail label (cat "expected an Alien toolchain " op " " want ", found " known
+                           "; use a toolchain in that range or pick a package version that accepts yours"))))))
+
+  ;; Finds a release version among --version tokens, accepting v0.1.1 and 0.1.1 spellings.
+  (def- compiler-version-loop ((toks (list str))) -> str
+    (if (null toks) ""
+      (let* ((tok (car toks))
+             (bare (if (and (fx> (len tok) 1) (fx= (at tok 0) 118) (digit-p (at tok 1)))
+                     (sub tok 1 (len tok))
+                     tok)))
+        (if (and (version-p bare) (s/contains bare ".")) bare (compiler-version-loop (cdr toks))))))
+
+  ;; Reads a release version out of a compiler's --version output. A dev build reports none, so this returns "".
+  (def parse-compiler-version ((txt str)) -> str
+    (compiler-version-loop (s/split-ws txt)))
+
+  ;; True when every byte of s0 is a lowercase hex digit.
+  (def- hex-loop-p ((s0 str) (i i64) (n i64) (lower-only bool)) -> bool
+    (if (fx>= i n) t
+      (let ((b (at s0 i)))
+        (and (or (digit-p b) (and (fx>= b 97) (fx<= b 102))
+                 (and (not lower-only) (fx>= b 65) (fx<= b 70)))
+             (hex-loop-p s0 (fx+ i 1) n lower-only)))))
+
+  ;; True when s0 is exactly n hex characters.
+  (def- hex-p ((s0 str) (n i64) (lower-only bool)) -> bool
+    (and (fx= (len s0) n) (hex-loop-p s0 0 n lower-only)))
+
+  ;; True when s0 is a 40-character lowercase Git object name.
+  (def hex40-p ((s0 str)) -> bool (hex-p s0 40 t))
+
+  ;; True when s0 is a 64-character lowercase SHA-256 hex string.
+  (def hex64-p ((s0 str)) -> bool (hex-p s0 64 t))
+
+  ;; Windows device names a portable tree cannot use, with or without an extension.
+  (def- reserved-names () -> (list str)
+    (list "con" "prn" "aux" "nul" "com0" "com1" "com2" "com3" "com4" "com5" "com6" "com7" "com8" "com9"
+          "lpt0" "lpt1" "lpt2" "lpt3" "lpt4" "lpt5" "lpt6" "lpt7" "lpt8" "lpt9"))
+
+  ;; True when one path component is a Windows reserved name before its first dot.
+  (def- reserved-p ((comp str)) -> bool
+    (let* ((dot (bytes-find-byte comp 0 46))
+           (base (ascii-lower (if (fx< dot 0) comp (sub comp 0 dot)))))
+      (str-in-p base (reserved-names))))
+
+  ;; True when byte b may appear in a tree path: printable ASCII apart from the separators and Windows-invalid set.
+  (def- path-byte-p ((b i64)) -> bool
+    (and (fx>= b 32) (fx<= b 126)
+         (not (fx= b 60)) (not (fx= b 62)) (not (fx= b 58)) (not (fx= b 34))
+         (not (fx= b 92)) (not (fx= b 124)) (not (fx= b 63)) (not (fx= b 42))))
+
+  ;; True when every byte of s0 may appear in a tree path.
+  (def- path-bytes-p ((s0 str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((path-byte-p (at s0 i)) (path-bytes-p s0 (fx+ i 1) n)) (t nil)))
+
+  ;; Names the first problem with one tree path component, or returns "" when the component is portable.
+  (def- component-problem ((comp str)) -> str
+    (let ((n (len comp)))
+      (cond
+        ((fx= n 0) "an empty component")
+        ((fx> n 100) "a component over 100 bytes")
+        ((or (equal comp ".") (equal comp "..")) "a . or .. component")
+        ((not (path-bytes-p comp 0 n))
+         "a byte outside printable ASCII, or one of < > : \" \\ | ? *")
+        ((or (fx= (at comp (fx- n 1)) 46) (fx= (at comp (fx- n 1)) 32) (fx= (at comp 0) 32))
+         "a leading space, or a trailing dot or space")
+        ((reserved-p comp) "a Windows reserved name")
+        ((equal (ascii-lower comp) ".git") "a .git component")
+        (t ""))))
+
+  ;; Finds the first component problem in a path, if any.
+  (def- components-problem ((comps (list str))) -> str
+    (if (null comps) ""
+      (let ((p (component-problem (car comps))))
+        (if (fx> (len p) 0) p (components-problem (cdr comps))))))
+
+  ;; Names why a package-tree path is not portable, or returns "" when it is. The format takes ASCII-only paths
+  ;; knowingly, because case folding and Unicode normalization differ across filesystems.
+  (def tree-path-problem ((p str)) -> str
+    (cond
+      ((fx= (len p) 0) "an empty path")
+      ((fx> (len p) 240) "a path over 240 bytes")
+      ((fx= (at p 0) 47) "an absolute path")
+      (t (components-problem (s/split-char p 47)))))
+
+  ;; Rejects a path that must stay inside its package, such as lib, subdir, a license file, or a generated file.
+  (def- check-in-package ((label str) (field str) (p str)) -> str
+    (let ((prob (tree-path-problem p)))
+      (if (fx= (len prob) 0) p
+        (fail label (cat "expected (" field " ...) to stay inside the package as a portable relative path, found '"
+                         (clean-diag p) "' with " prob "; fix the path in the manifest")))))
+
+  ;; True when the components of a local source path are usable. Dot components stay legal here, since ../x is the point.
+  (def- local-components-p ((comps (list str))) -> bool
+    (cond
+      ((null comps) t)
+      ((fx= (len (car comps)) 0) nil)
+      ((not (path-bytes-p (car comps) 0 (len (car comps)))) nil)
+      (t (local-components-p (cdr comps)))))
+
+  ;; Checks a root-relative path dependency spelling. It must be relative, since the lockfile records it as written.
+  (def- check-local-path ((label str) (p str)) -> str
+    (cond
+      ((or (fx= (len p) 0) (fx> (len p) 1024) (fx= (at p 0) 47)
+           (not (local-components-p (s/split-char p 47))))
+       (fail label (cat "expected a relative local path such as \"../thing\", found '" (clean-diag p)
+                        "'; write the path relative to the root manifest")))
+      (t p)))
+
+  ;; True when percent escapes in s0 are all two hex digits and no forbidden URL byte appears.
+  (def- url-bytes-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (at s0 i)))
+        (cond
+          ((fx= b 37)
+           (and (fx< (fx+ i 2) n) (hex-loop-p (sub s0 (fx+ i 1) (fx+ i 3)) 0 2 nil) (url-bytes-p s0 (fx+ i 3) n)))
+          ((or (fx<= b 32) (fx>= b 127) (fx= b 34) (fx= b 60) (fx= b 62) (fx= b 92) (fx= b 94)
+               (fx= b 96) (fx= b 123) (fx= b 124) (fx= b 125) (fx= b 63) (fx= b 35) (fx= b 59))
+           nil)
+          (t (url-bytes-p s0 (fx+ i 1) n))))))
+
+  ;; Counts occurrences of byte b in s0.
+  (def- count-byte ((s0 str) (b i64) (i i64) (n i64) (acc i64)) -> i64
+    (cond ((fx>= i n) acc)
+          ((fx= (at s0 i) b) (count-byte s0 b (fx+ i 1) n (fx+ acc 1)))
+          (t (count-byte s0 b (fx+ i 1) n acc))))
+
+  ;; True when an ssh user name is plain letters, digits, dot, underscore, or hyphen, with no password colon.
+  (def- url-user-p ((u str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx= n 0) nil)
+      ((fx>= i n) t)
+      (t
+       (let ((b (at u i)))
+         (and (or (and (fx>= b 65) (fx<= b 90)) (lower-p b) (digit-p b) (fx= b 46) (fx= b 95) (fx= b 45))
+              (url-user-p u (fx+ i 1) n))))))
+
+  ;; True when host bytes are letters, digits, dot, hyphen, underscore, or IPv6 brackets and colons.
+  (def- url-host-loop-p ((h str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (at h i)))
+        (and (or (and (fx>= b 65) (fx<= b 90)) (lower-p b) (digit-p b) (fx= b 46) (fx= b 45) (fx= b 95)
+                 (fx= b 91) (fx= b 93) (fx= b 58))
+             (url-host-loop-p h (fx+ i 1) n)))))
+
+  ;; Checks a host with an optional decimal port. A bracketed IPv6 literal keeps its colons inside the brackets.
+  (def- url-host-p ((h str)) -> bool
+    (and (fx> (len h) 0) (fx<= (len h) 255) (url-host-loop-p h 0 (len h))
+         (not (s/contains h ".."))
+         (let ((colon (s/last-index-of h ":")))
+           (cond
+             ((fx< colon 0) t)
+             ((s/ends-with h "]") (s/starts-with h "["))
+             (t (let ((port (sub h (fx+ colon 1) (len h))))
+                  (and (fx> colon 0) (fx> (len port) 0) (fx<= (len port) 5)
+                       (class-loop port 0 (len port) "version")
+                       (not (s/contains port "."))
+                       (fx<= (int port) 65535) (fx> (int port) 0)
+                       (or (fx= (count-byte h 58 0 (len h) 0) 1) (s/starts-with h "[")))))))))
+
+  ;; Checks the authority and repository path of an https or ssh URL. HTTPS userinfo is refused outright, since a
+  ;; token there would end up committed in manifests and lockfiles.
+  (def- check-net-url ((label str) (scheme str) (url str) (rest str)) -> str
+    (let ((slash (bytes-find-byte rest 0 47)))
+      (if (or (fx<= slash 0) (fx>= (fx+ slash 1) (len rest)))
+        (fail label (cat "expected a " scheme " URL with a host and a repository path, found '"
+                         (clean-diag url) "'; fix the URL in the manifest"))
+        (let* ((auth (sub rest 0 slash))
+               (ats (count-byte auth 64 0 (len auth) 0)))
+          (cond
+            ((and (equal scheme "https") (fx> ats 0))
+             (fail label "expected an https URL without userinfo, found credentials before the host; remove the token and use your Git credential configuration instead"))
+            ((fx> ats 1) (fail label (cat "expected at most one @ in the URL authority, found '" (clean-diag url) "'; fix the URL")))
+            ((fx= ats 1)
+             (let ((at-i (bytes-find-byte auth 0 64)))
+               (if (and (url-user-p (sub auth 0 at-i) 0 at-i) (url-host-p (sub auth (fx+ at-i 1) (len auth))))
+                 url
+                 (fail label (cat "expected a plain user and host in the ssh URL, found '" (clean-diag url) "'; fix the URL")))))
+            ((url-host-p auth) url)
+            (t (fail label (cat "expected a plain host in the URL, found '" (clean-diag url) "'; fix the URL"))))))))
+
+  ;; Checks a Git URL against the scheme allowlist. Anything past https, ssh, and file is refused, which covers
+  ;; Git's ext:: and fd:: transports and option-shaped spellings before Git ever sees the string.
+  (def- check-git-url ((label str) (url str)) -> str
+    (let ((sep (string-find url "://" 0)))
+      (cond
+        ((or (fx<= sep 0) (fx> (len url) 2048) (not (url-bytes-p url 0 (len url))))
+         (fail label (cat "expected an https://, ssh://, or file:// Git URL without spaces, a query, or a fragment, found '"
+                          (clean-diag url) "'; fix the URL in the manifest")))
+        (t
+         (let ((scheme (sub url 0 sep)) (rest (sub url (fx+ sep 3) (len url))))
+           (cond
+             ((or (equal scheme "https") (equal scheme "ssh")) (check-net-url label scheme url rest))
+             ((equal scheme "file")
+              (if (or (and (fx> (len rest) 1) (fx= (at rest 0) 47) (not (s/starts-with rest "//")))
+                      (s/starts-with rest "localhost/"))
+                url
+                (fail label (cat "expected an absolute file:/// URL, found '" (clean-diag url) "'; fix the URL"))))
+             (t (fail label (cat "expected an https://, ssh://, or file:// Git URL, found scheme '" (clean-diag scheme)
+                                 "'; other transports are not allowed, so rewrite the source")))))))))
+
+  ;; True when one ref component is a plain tag or branch component.
+  (def- ref-component-p ((comp str)) -> bool
+    (and (fx> (len comp) 0)
+         (not (fx= (at comp 0) 46))
+         (not (s/ends-with (ascii-lower comp) ".lock"))))
+
+  ;; True when every byte of a ref is a letter, digit, dot, underscore, hyphen, or slash.
+  (def- ref-bytes-p ((r str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (at r i)))
+        (and (or (and (fx>= b 65) (fx<= b 90)) (lower-p b) (digit-p b)
+                 (fx= b 46) (fx= b 95) (fx= b 45) (fx= b 47))
+             (ref-bytes-p r (fx+ i 1) n)))))
+
+  ;; True when every slash-separated ref component is plain.
+  (def- ref-components-p ((comps (list str))) -> bool
+    (cond ((null comps) t) ((ref-component-p (car comps)) (ref-components-p (cdr comps))) (t nil)))
+
+  ;; Checks a tag or branch name. No .., colons, leading dashes, empty components, or trailing dots get through.
+  (def- check-ref ((label str) (r str)) -> str
+    (if (and (fx> (len r) 0) (fx<= (len r) 200) (ref-bytes-p r 0 (len r))
+             (not (fx= (at r 0) 45)) (not (fx= (at r 0) 47))
+             (not (fx= (at r (fx- (len r) 1)) 47)) (not (fx= (at r (fx- (len r) 1)) 46))
+             (not (s/contains r "..")) (not (equal r "HEAD"))
+             (ref-components-p (s/split-char r 47)))
+      r
+      (fail label (cat "expected a plain tag or branch name, found ref '" (clean-diag r)
+                       "'; name the tag or branch directly, without .., colons, or a leading dash"))))
+
+  ;; Indexes the clauses of one form by head symbol, rejecting unknown and duplicate fields. The format field is
+  ;; the escape hatch for growth, so a field this tool does not know is an error rather than something to guess at.
+  (def- field-loop ((label str) (clauses (list any)) (allowed (list str)) (m any)) -> any
+    (if (null clauses) m
+      (let* ((c (car clauses)) (head (x/form-head c)))
+        (cond
+          ((fx= (len head) 0)
+           (fail label "expected each field to be a list starting with a symbol, found something else; fix the file"))
+          ((not (str-in-p head allowed))
+           (fail label (cat "expected only format 1 fields, found unknown field '" (clean-diag head)
+                            "'; remove it, or upgrade alien-deps if a newer format defines it")))
+          ((has m head) (fail label (cat "expected one (" head " ...) field, found a duplicate; keep one")))
+          (t (field-loop label (cdr clauses) allowed (put m head c)))))))
+
+  ;; Indexes clauses by field name for one form.
+  (def- fields ((label str) (clauses (list any)) (allowed (list str))) -> any
+    (field-loop label clauses allowed (map)))
+
+  ;; Returns the arguments of a clause, or nil for an absent clause.
+  (def- args ((clause any)) -> (list any)
+    (if (pairp clause) (cdr clause) nil))
+
+  ;; Requires a field to be present and returns its clause.
+  (def- required ((label str) (m any) (field str)) -> any
+    (if (has m field) (get m field)
+      (fail label (cat "expected a (" field " ...) field, found none; add it to the file"))))
+
+  ;; Reads a field that holds exactly one symbol.
+  (def- one-sym ((label str) (clause any) (field str)) -> str
+    (let ((a (args clause)))
+      (if (and (pairp a) (null (cdr a)) (x/sym-p (car a))) (x/sym-name (car a))
+        (fail label (cat "expected (" field " <symbol>), found another shape; fix the field")))))
+
+  ;; Reads a field that holds exactly one string.
+  (def- one-text ((label str) (clause any) (field str)) -> str
+    (let ((a (args clause)))
+      (if (and (pairp a) (null (cdr a)) (x/text-p (car a))) (x/text-value (car a))
+        (fail label (cat "expected (" field " \"...\"), found another shape; fix the field")))))
+
+  ;; Checks a (format 1) clause. A format this tool does not know tells the reader to upgrade instead of guessing.
+  (def- check-format ((label str) (m any)) -> bool
+    (let ((a (args (required label m "format"))))
+      (if (and (pairp a) (null (cdr a)) (x/int-p (car a)))
+        (if (fx= (x/int-value (car a)) 1) t
+          (fail label (cat "expected format 1, found format " (str (x/int-value (car a)))
+                           "; upgrade alien-deps to a version that knows that format")))
+        (fail label "expected (format 1), found another shape; fix the field"))))
+
+  ;; Reads string arguments, rejecting any other atom and any duplicate.
+  (def- text-list-loop ((label str) (field str) (a (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (reverse acc))
+      ((not (x/text-p (car a)))
+       (fail label (cat "expected strings inside (" field " ...), found something else; fix the field")))
+      ((str-in-p (x/text-value (car a)) acc)
+       (fail label (cat "expected each entry of (" field " ...) once, found '" (clean-diag (x/text-value (car a)))
+                        "' twice; remove the duplicate")))
+      (t (text-list-loop label field (cdr a) (cons (x/text-value (car a)) acc)))))
+
+  ;; Reads a field of distinct strings, allowing the field itself to be absent.
+  (def- text-list ((label str) (m any) (field str)) -> (list str)
+    (if (has m field)
+      (let ((xs (text-list-loop label field (args (get m field)) nil)))
+        (if (null xs) (fail label (cat "expected at least one string inside (" field " ...), found none; add one or drop the field")) xs))
+      nil))
+
+  ;; Checks that every listed path stays inside the package.
+  (def- check-paths ((label str) (field str) (ps (list str)) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc)
+      (check-paths label field (cdr ps) (cons (check-in-package label field (car ps)) acc))))
+
+  ;; Reads capability symbols, rejecting duplicates and unknown names.
+  (def- caps-names-loop ((label str) (field str) (a (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (reverse acc))
+      ((not (x/sym-p (car a)))
+       (fail label (cat "expected capability symbols inside (" field " ...), found something else; fix the field")))
+      ((str-in-p (x/sym-name (car a)) acc)
+       (fail label (cat "expected each capability once, found '" (x/sym-name (car a)) "' twice; remove the duplicate")))
+      ((and (not (equal (x/sym-name (car a)) "none")) (not (str-in-p (x/sym-name (car a)) (caps-names))))
+       (fail label (cat "expected capabilities as --caps spells them, found '" (clean-diag (x/sym-name (car a)))
+                        "'; use io, fs-ro, fs-rw, fs, net, exec, actors, jit, try, ffi, trace, or none")))
+      (t (caps-names-loop label field (cdr a) (cons (x/sym-name (car a)) acc)))))
+
+  ;; Reads one capability list: none on its own, or capability names that normalize to primitives.
+  (def- parse-caps ((label str) (field str) (a (list any))) -> (list str)
+    (let ((names (caps-names-loop label field a nil)))
+      (cond
+        ((null names) (fail label (cat "expected (" field " none) or a capability list, found an empty field; say none if it needs nothing")))
+        ((and (str-in-p "none" names) (fx> (length names) 1))
+         (fail label (cat "expected none on its own inside (" field " ...), found it beside other capabilities; drop none or the rest")))
+        ((str-in-p "none" names) nil)
+        (t (caps-normalize names)))))
+
+  ;; Checks balanced parentheses in a license expression.
+  (def- balanced-p ((s0 str) (i i64) (n i64) (depth i64)) -> bool
+    (if (fx>= i n) (fx= depth 0)
+      (let ((d (cond ((fx= (at s0 i) 40) (fx+ depth 1)) ((fx= (at s0 i) 41) (fx- depth 1)) (t depth))))
+        (and (fx>= d 0) (balanced-p s0 (fx+ i 1) n d)))))
+
+  ;; Checks an SPDX license expression by character set and balance. The tool does not check license law.
+  (def- check-license ((label str) (lic str)) -> str
+    (if (and (fx> (len lic) 0) (fx<= (len lic) 200) (class-loop lic 0 (len lic) "license")
+             (not (fx= (at lic 0) 32)) (not (fx= (at lic (fx- (len lic) 1)) 32))
+             (not (s/contains lic "  ")) (balanced-p lic 0 (len lic) 0))
+      lic
+      (fail label (cat "expected an SPDX license expression such as \"MIT OR Apache-2.0\", found '"
+                       (clean-diag lic) "'; fix the license field"))))
+
+  ;; Checks a package name field.
+  (def- check-name ((label str) (n str)) -> str
+    (if (name-p n) n
+      (fail label (cat "expected a package name of lowercase letters, digits, and hyphens starting with a letter, found '"
+                       (clean-diag n) "'; rename the package in the manifest"))))
+
+  ;; Checks a namespace field, which must be one module path component.
+  (def- check-namespace ((label str) (n str)) -> str
+    (if (component-p n) n
+      (fail label (cat "expected a namespace that is one module component such as redact, found '" (clean-diag n)
+                       "'; use a lowercase letter, then lowercase letters, digits, or underscores"))))
+
+  ;; Checks a version field.
+  (def- check-version ((label str) (field str) (v str)) -> str
+    (if (version-p v) v
+      (fail label (cat "expected a version of digits and dots inside (" field " ...), found '" (clean-diag v)
+                       "'; write it like \"0.1.0\""))))
+
+  ;; Reads (alien (>= "0.1.1") ...) constraints.
+  (def- constraints-loop ((label str) (a (list any)) (acc (list any))) -> (list any)
+    (if (null a) (reverse acc)
+      (let* ((c (car a)) (op (x/form-head c)))
+        (if (and (str-in-p op (list ">=" "<=" ">" "<" "=")) (pairp (args c)) (null (cdr (args c)))
+                 (x/text-p (car (args c))))
+          (constraints-loop label (cdr a)
+                            (cons (put (put (map) "op" op) "version" (check-version label "alien" (x/text-value (car (args c))))) acc))
+          (fail label "expected constraints like (>= \"0.1.1\") inside (alien ...), found another shape; fix the field")))))
+
+  ;; Reads the optional toolchain pin. The version is required; the exact Alien revision is optional.
+  (def- parse-toolchain ((label str) (clause any)) -> any
+    (if (null clause) nil
+      (let* ((m (fields label (args clause) (list "version" "rev")))
+             (rev (if (has m "rev") (one-text label (get m "rev") "rev") "")))
+        (cond
+          ((and (fx> (len rev) 0) (not (hex-p rev 40 nil)))
+           (fail label "expected a 40-hex toolchain revision, found another spelling; paste the exact alienlang/alien commit"))
+          (t (put (put (map) "version" (check-version label "toolchain" (one-text label (required label m "version") "version")))
+                  "rev" (ascii-lower rev)))))))
+
+  ;; Reads one dependency or override source. Exactly one source, a Git source needs exactly one of ref and rev,
+  ;; and subdir belongs to Git. An override replaces a source only, so it may not carry a capability grant.
+  (def- parse-requirement ((label str) (entry any) (override-p bool)) -> any
+    (let* ((the-name (check-name label (x/form-head entry)))
+           (kind-word (if override-p "override" "dependency"))
+           (l2 (cat label " " kind-word " '" the-name "'"))
+           (m (fields l2 (args entry) (list "git" "path" "ref" "rev" "subdir" "max-caps")))
+           (grant (if (and (not override-p) (has m "max-caps")) (parse-caps l2 "max-caps" (args (get m "max-caps"))) nil)))
+      (cond
+        ((and override-p (has m "max-caps"))
+         (fail l2 "expected an override to replace the source alone, found (max-caps ...); grants still come from the dependency edges, so remove it"))
+        ((and (has m "git") (has m "path"))
+         (fail l2 "expected exactly one source, found both (git ...) and (path ...); keep one"))
+        ((has m "git")
+         (cond
+           ((and (has m "ref") (has m "rev"))
+            (fail l2 "expected exactly one of (ref ...) and (rev ...), found both; keep the ref you update from or the fixed rev"))
+           ((and (not (has m "ref")) (not (has m "rev")))
+            (fail l2 "expected (ref \"v0.1.0\") or (rev \"<40-hex>\") beside the Git URL, found neither; add one"))
+           ((and (has m "rev") (not (hex-p (one-text l2 (get m "rev") "rev") 40 nil)))
+            (fail l2 "expected a 40-hex revision, found another spelling; SHA-256 Git repositories are not supported in v1"))
+           (t
+            (let ((src (put (put (put (put (put (map) "kind" "git")
+                                           "url" (check-git-url l2 (one-text l2 (get m "git") "git")))
+                                      "ref" (if (has m "ref") (check-ref l2 (one-text l2 (get m "ref") "ref")) ""))
+                                 "rev" (if (has m "rev") (ascii-lower (one-text l2 (get m "rev") "rev")) ""))
+                            "subdir" (if (has m "subdir") (check-in-package l2 "subdir" (one-text l2 (get m "subdir") "subdir")) ""))))
+              (put (put (put (map) "name" the-name) "source" src) "max-caps" grant)))))
+        ((has m "path")
+         (if (or (has m "ref") (has m "rev") (has m "subdir"))
+           (fail l2 "expected a path source on its own, found ref, rev, or subdir beside it; point the path at the package directory itself")
+           (put (put (put (map) "name" the-name)
+                     "source" (put (put (map) "kind" "path") "path" (check-local-path l2 (one-text l2 (get m "path") "path"))))
+                "max-caps" grant)))
+        (t (fail l2 "expected a (git \"...\") or (path \"...\") source, found neither; add one")))))
+
+  ;; Reads a (deps ...) or (overrides ...) list, rejecting a name that appears twice.
+  (def- requirements-loop ((label str) (a (list any)) (override-p bool) (seen (list str)) (acc (list any))) -> (list any)
+    (if (null a) (reverse acc)
+      (let ((r (parse-requirement label (car a) override-p)))
+        (if (str-in-p (ms r "name") seen)
+          (fail label (cat "expected each " (if override-p "override" "dependency") " name once, found '"
+                           (ms r "name") "' twice; remove the duplicate"))
+          (requirements-loop label (cdr a) override-p (cons (ms r "name") seen) (cons r acc))))))
+
+  ;; Reads an optional (deps ...) or (overrides ...) field.
+  (def- requirements ((label str) (m any) (field str) (override-p bool)) -> (list any)
+    (if (has m field) (requirements-loop label (args (get m field)) override-p nil nil) nil))
+
+  ;; Parses and checks one alien.sexp manifest. The tree checks that need files on disk happen later.
+  (def parse-manifest ((label str) (txt str)) -> any
+    (let ((form (x/parse-sexp label txt 262144)))
+      (if (not (equal (x/form-head form) "alien-package"))
+        (fail label "expected one (alien-package ...) form, found another top-level form; fix the manifest")
+        (let* ((m (fields label (args form)
+                          (list "format" "name" "namespace" "version" "license" "license-files" "lib"
+                                "caps" "alien" "toolchain" "deps" "overrides" "generated")))
+               (_f (check-format label m))
+               (the-name (check-name label (one-sym label (required label m "name") "name"))))
+          (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+            "name" the-name)
+            "namespace" (if (has m "namespace") (check-namespace label (one-sym label (get m "namespace") "namespace")) ""))
+            "version" (check-version label "version" (one-text label (required label m "version") "version")))
+            "license" (check-license label (one-text label (required label m "license") "license")))
+            "license-files" (check-paths label "license-files" (text-list label m "license-files") nil))
+            "lib" (if (has m "lib") (check-in-package label "lib" (one-text label (get m "lib") "lib")) "lib"))
+            "lib-explicit" (has m "lib"))
+            "caps" (parse-caps label "caps" (args (required label m "caps"))))
+            "alien" (if (has m "alien") (constraints-loop label (args (get m "alien")) nil) nil))
+            "toolchain" (parse-toolchain label (if (has m "toolchain") (get m "toolchain") nil)))
+            "deps" (requirements label m "deps" nil))
+            "overrides" (requirements label m "overrides" t))
+            "generated" (check-paths label "generated" (text-list label m "generated") nil))))))
+
+  ;; True when a source names something on this disk: a path, or a file:// Git URL. Both belong to the root alone.
+  (def source-local-p ((src any)) -> bool
+    (or (equal (ms src "kind") "path") (s/starts-with (ms src "url") "file://")))
+
+  ;; Renders a source in lockfile spelling. This string is also the identity the conflict check compares, since
+  ;; v1 does no URL normalization and two spellings are two requirements.
+  (def source-render ((src any)) -> str
+    (if (equal (ms src "kind") "path")
+      (cat "(source (path " (x/quote-string (ms src "path")) "))")
+      (cat "(source (git " (x/quote-string (ms src "url")) ") "
+           (if (fx> (len (ms src "ref")) 0)
+             (cat "(ref " (x/quote-string (ms src "ref")) ")")
+             (cat "(rev " (x/quote-string (ms src "rev")) ")"))
+           (if (fx> (len (ms src "subdir")) 0) (cat " (subdir " (x/quote-string (ms src "subdir")) ")") "")
+           ")")))
+
+  ;; Describes a source for an error message or an update report.
+  (def source-description ((src any)) -> str
+    (if (equal (ms src "kind") "path")
+      (cat "path " (ms src "path"))
+      (cat "git " (ms src "url")
+           (if (fx> (len (ms src "ref")) 0) (cat " ref " (ms src "ref")) (cat " rev " (ms src "rev")))
+           (if (fx> (len (ms src "subdir")) 0) (cat " subdir " (ms src "subdir")) ""))))
+
+  ;; Reads the (source ...) clause of a lockfile package back into a source map, reusing the manifest checks.
+  (def- parse-lock-source ((label str) (clause any)) -> any
+    (let ((fake (cons (vec "sym" "placeholder") (args clause))))
+      (mget (parse-requirement label fake t) "source")))
+
+  ;; Reads grant entries like (my-app io fs-ro), rejecting a consumer that appears twice.
+  (def- grants-loop ((label str) (a (list any)) (seen (list str)) (acc (list any))) -> (list any)
+    (if (null a) (reverse acc)
+      (let ((consumer (check-name label (x/form-head (car a)))))
+        (cond
+          ((str-in-p consumer seen)
+           (fail label (cat "expected one grant from '" consumer "', found two; run alien-deps lock to regenerate the lockfile")))
+          (t (grants-loop label (cdr a) (cons consumer seen)
+                          (cons (put (put (map) "consumer" consumer)
+                                     "caps" (parse-caps label "grants" (args (car a)))) acc)))))))
+
+  ;; Intersects every grant, starting from all primitives so the first grant sets the ceiling.
+  (def- ceiling-of ((grants (list any)) (acc (list str))) -> (list str)
+    (if (null grants) acc (ceiling-of (cdr grants) (caps-intersection acc (mget (car grants) "caps")))))
+
+  ;; Reads dependency names from a lockfile (deps ...) clause.
+  (def- lock-deps-loop ((label str) (a (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (reverse acc))
+      ((not (x/sym-p (car a))) (fail label "expected dependency names inside (deps ...); run alien-deps lock to regenerate the lockfile"))
+      ((str-in-p (x/sym-name (car a)) acc) (fail label "expected each locked dependency once; run alien-deps lock"))
+      (t (lock-deps-loop label (cdr a) (cons (check-name label (x/sym-name (car a))) acc)))))
+
+  ;; Parses one locked package and checks its own consistency: source shape, hash spelling, and a ceiling that
+  ;; really is the intersection of the recorded grants.
+  (def- parse-lock-package ((label str) (clause any)) -> any
+    (let* ((m (fields label (args clause)
+                      (list "name" "version" "namespace" "lib" "license" "source" "commit" "sha256"
+                            "override" "caps" "ceiling" "grants" "deps")))
+           (the-name (check-name label (one-sym label (required label m "name") "name")))
+           (l2 (cat "package '" the-name "' in " label))
+           (src (parse-lock-source l2 (required label m "source")))
+           (commit (if (has m "commit") (one-text l2 (get m "commit") "commit") ""))
+           (sha (one-text l2 (required label m "sha256") "sha256"))
+           (grants (sort-by-key (grants-loop l2 (args (required label m "grants")) nil nil) "consumer"))
+           (caps (parse-caps l2 "caps" (args (required label m "caps"))))
+           (ceiling (parse-caps l2 "ceiling" (args (required label m "ceiling")))))
+      (cond
+        ((and (equal (ms src "kind") "git") (not (hex-p commit 40 t)))
+         (fail l2 "expected a 40-hex locked commit for a Git package, found another spelling; run alien-deps lock"))
+        ((and (fx> (len (ms src "rev")) 0) (not (equal commit (ms src "rev"))))
+         (fail l2 "expected the locked commit to be the revision the manifest fixed; run alien-deps lock"))
+        ((and (equal (ms src "kind") "path") (fx> (len commit) 0))
+         (fail l2 "expected no commit for a path package, since a directory has none; run alien-deps lock"))
+        ((not (hex64-p sha)) (fail l2 "expected a 64-hex content hash, found another spelling; run alien-deps lock"))
+        ((null grants) (fail l2 "expected at least one recorded grant, found none; run alien-deps lock"))
+        ((not (caps-equal-p ceiling (ceiling-of grants (caps-order))))
+         (fail l2 (cat "expected the ceiling to be the intersection of the grants (" (caps-render (ceiling-of grants (caps-order)))
+                       "), found " (caps-render ceiling) "; run alien-deps lock")))
+        ((not (caps-subset-p caps ceiling))
+         (fail l2 (cat "expected declared capabilities " (caps-render caps) " to fit the ceiling "
+                       (caps-render ceiling) "; raise a grant in a manifest or drop the dependency")))
+        ((and (has m "override")
+              (not (and (pairp (args (get m "override"))) (null (cdr (args (get m "override"))))
+                        (equal (x/sym-name (car (args (get m "override")))) "t"))))
+         (fail l2 "expected (override t), found another shape; run alien-deps lock"))
+        (t
+         (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+           "name" the-name)
+           "version" (check-version l2 "version" (one-text l2 (required label m "version") "version")))
+           "namespace" (check-namespace l2 (one-sym l2 (required label m "namespace") "namespace")))
+           "lib" (check-in-package l2 "lib" (one-text l2 (required label m "lib") "lib")))
+           "license" (check-license l2 (one-text l2 (required label m "license") "license")))
+           "source" src)
+           "commit" commit)
+           "sha256" sha)
+           "override" (has m "override"))
+           "caps" caps)
+           "ceiling" ceiling)
+           "grants" grants)
+           "deps" (s/sort-strings (lock-deps-loop l2 (args (required label m "deps")) nil)))))))
+
+  ;; Collects lockfile clauses, allowing many packages but only one of each other clause.
+  (def- lock-clauses ((label str) (clauses (list any)) (m any) (pkgs (list any))) -> any
+    (if (null clauses) (vec m (reverse pkgs))
+      (let ((head (x/form-head (car clauses))))
+        (cond
+          ((equal head "package") (lock-clauses label (cdr clauses) m (cons (car clauses) pkgs)))
+          ((not (str-in-p head (list "format" "root" "toolchain")))
+           (fail label (cat "expected only format, root, toolchain, and package clauses, found '" (clean-diag head)
+                            "'; run alien-deps lock to regenerate the lockfile")))
+          ((has m head) (fail label (cat "expected one (" head " ...) clause, found a duplicate; run alien-deps lock")))
+          (t (lock-clauses label (cdr clauses) (put m head (car clauses)) pkgs))))))
+
+  ;; Parses locked packages, rejecting a name that appears twice.
+  (def- lock-packages-loop ((label str) (clauses (list any)) (seen (list str)) (acc (list any))) -> (list any)
+    (if (null clauses) (sort-by-key (reverse acc) "name")
+      (let ((p (parse-lock-package label (car clauses))))
+        (if (str-in-p (ms p "name") seen)
+          (fail label (cat "expected one locked entry for '" (ms p "name") "', found two; run alien-deps lock"))
+          (lock-packages-loop label (cdr clauses) (cons (ms p "name") seen) (cons p acc))))))
+
+  ;; Parses alien.lock. A malformed lockfile is an error even for lock itself, since regenerating over it would
+  ;; quietly drop the pins that make refs safe.
+  (def parse-lock ((label str) (txt str)) -> any
+    (let ((form (x/parse-sexp label txt 4194304)))
+      (if (not (equal (x/form-head form) "alien-lock"))
+        (fail label "expected one (alien-lock ...) form, found another top-level form; run alien-deps lock")
+        (let* ((parts (lock-clauses label (args form) (map) nil))
+               (m (at parts 0))
+               (_f (check-format label m))
+               (rm (fields label (args (required label m "root")) (list "name" "namespace" "lib" "caps")))
+               (root (put (put (put (put (map)
+                 "name" (check-name label (one-sym label (required label rm "name") "name")))
+                 "namespace" (if (has rm "namespace") (check-namespace label (one-sym label (get rm "namespace") "namespace")) ""))
+                 "lib" (if (has rm "lib") (check-in-package label "lib" (one-text label (get rm "lib") "lib")) ""))
+                 "caps" (parse-caps label "caps" (args (required label rm "caps"))))))
+          (put (put (put (map) "root" root)
+                    "toolchain" (parse-toolchain label (if (has m "toolchain") (get m "toolchain") nil)))
+               "packages" (lock-packages-loop label (at parts 1) nil nil))))))
+
+  ;; Registers one path or directory prefix in the case-folded map, rejecting collisions and file-directory clashes.
+  (def- claim-path ((label str) (seen any) (p str) (kind str)) -> any
+    (let* ((folded (ascii-lower p)) (old (get-or seen folded nil)))
+      (cond
+        ((null old) (put seen folded (vec p kind)))
+        ((and (equal (at old 0) p) (equal (at old 1) kind)) seen)
+        ((equal (at old 0) p)
+         (fail label (cat "expected '" (clean-diag p) "' to be one kind of entry, found it as both a file and a directory; fix the package tree")))
+        (t (fail label (cat "expected paths that stay distinct after case folding, found '" (clean-diag (at old 0))
+                            "' and '" (clean-diag p) "'; rename one, since a default macOS filesystem cannot tell them apart"))))))
+
+  ;; Claims directory prefixes for the components already walked, then the full file path.
+  (def- claim-components ((label str) (seen any) (comps (list str)) (prefix str)) -> any
+    (if (null (cdr comps))
+      (claim-path label seen (if (fx= (len prefix) 0) (car comps) (cat prefix "/" (car comps))) "file")
+      (let ((dir (if (fx= (len prefix) 0) (car comps) (cat prefix "/" (car comps)))))
+        (claim-components label (claim-path label seen dir "dir") (cdr comps) dir))))
+
+  ;; Validates tree entries one by one: path, mode, per-file and total size, hash spelling, and collisions.
+  (def- tree-loop ((label str) (entries (list any)) (seen any) (exact any) (total i64) (acc (list any))) -> (list any)
+    (if (null entries) (sort-by-key (reverse acc) "path")
+      (let* ((e (car entries)) (p (ms e "path")) (mode (ms e "mode"))
+             (size (mget e "size")) (prob (tree-path-problem p)))
+        (cond
+          ((fx> (len prob) 0)
+           (fail label (cat "expected portable ASCII tree paths, found '" (clean-diag p) "' with " prob
+                            "; rename the file in the package")))
+          ((not (or (equal mode "100644") (equal mode "100755")))
+           (fail label (cat "expected regular files only, found mode " (clean-diag mode) " at '" (clean-diag p)
+                            "'; remove symlinks, submodules, and special files from the package")))
+          ((or (not (numberp size)) (fx< size 0) (fx> size 67108864))
+           (fail label (cat "expected each file to be at most 64 MiB, found " (str size) " bytes at '" (clean-diag p)
+                            "'; shrink the package")))
+          ((fx> (fx+ total size) 268435456)
+           (fail label "expected a package tree of at most 256 MiB in total, found more; shrink the package"))
+          ((and (fx> (len (ms e "sha256")) 0) (not (hex64-p (ms e "sha256"))))
+           (fail label (cat "expected a 64-hex hash for '" (clean-diag p) "'; the cache index is corrupt, so delete that cache entry and fetch again")))
+          ((has exact p)
+           (fail label (cat "expected each tree path once, found '" (clean-diag p) "' twice; fix the package tree")))
+          (t (tree-loop label (cdr entries)
+                        (claim-components label seen (s/split-char p 47) "")
+                        (put exact p t) (fx+ total size) (cons e acc)))))))
+
+  ;; Validates a whole package tree listing and returns it sorted by path bytes. The limits live in the format,
+  ;; because a local setting could quietly make an existing lockfile unusable on another machine.
+  (def validate-tree-entries ((label str) (entries (list any))) -> (list any)
+    (cond
+      ((fx> (length entries) 10000)
+       (fail label (cat "expected at most 10000 files in a package tree, found " (str (length entries))
+                        "; split or shrink the package")))
+      (t (tree-loop label entries (map) (map) 0 nil))))
+
+  ;; One NUL byte. Alien string syntax has no NUL escape, so the separator comes from a string buffer.
+  (def- nul-byte () -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)))
+
+  ;; Builds hash records: path, NUL, mode, NUL, decimal size, NUL, file hash, line feed.
+  (def- hash-records ((entries (list any)) (acc (list str))) -> (list str)
+    (if (null entries) (reverse acc)
+      (let ((e (car entries)))
+        (hash-records (cdr entries)
+                      (cons (cat (ms e "path") (nul-byte) (ms e "mode") (nul-byte) (str (mget e "size")) (nul-byte)
+                                 (ms e "sha256") "\n") acc)))))
+
+  ;; The content hash of a sorted tree, exactly as the design defines it so another implementation can match it.
+  (def tree-hash ((entries (list any))) -> str
+    (crypto/sha256-hex (bytes-concat (cons "alien-deps-tree-v1\n" (hash-records entries nil)))))
+
+  ;; Reads cache index file clauses.
+  (def- index-files-loop ((label str) (clauses (list any)) (acc (list any))) -> (list any)
+    (if (null clauses) (reverse acc)
+      (let ((head (x/form-head (car clauses))))
+        (if (not (equal head "file"))
+          (fail label "expected only (file ...) entries after the index header; the cache is corrupt, so delete that entry and fetch again")
+          (let* ((m (fields label (args (car clauses)) (list "path" "mode" "size" "sha256")))
+                 (size-a (args (required label m "size"))))
+            (if (not (and (pairp size-a) (null (cdr size-a)) (x/int-p (car size-a))))
+              (fail label "expected (size <integer>) in the cache index; delete that cache entry and fetch again")
+              (index-files-loop label (cdr clauses)
+                (cons (put (put (put (put (map)
+                  "path" (one-text label (required label m "path") "path"))
+                  "mode" (one-text label (required label m "mode") "mode"))
+                  "size" (x/int-value (car size-a)))
+                  "sha256" (one-text label (required label m "sha256") "sha256")) acc))))))))
+
+  ;; Splits an index into its header fields and file clauses.
+  (def- index-clauses ((label str) (clauses (list any)) (m any) (files (list any))) -> any
+    (if (null clauses) (vec m (reverse files))
+      (let ((head (x/form-head (car clauses))))
+        (cond
+          ((equal head "file") (index-clauses label (cdr clauses) m (cons (car clauses) files)))
+          ((not (str-in-p head (list "format" "sha256")))
+           (fail label "expected format, sha256, and file clauses in the cache index; delete that cache entry and fetch again"))
+          ((has m head) (fail label "expected one index header field of each kind; delete that cache entry and fetch again"))
+          (t (index-clauses label (cdr clauses) (put m head (car clauses)) files))))))
+
+  ;; Parses a cache index and recomputes the tree hash from its records, so an index edited to agree with a
+  ;; tampered tree still has to face the lockfile hash in the caller.
+  (def parse-index ((label str) (txt str)) -> any
+    (let ((form (x/parse-sexp label txt 8388608)))
+      (if (not (equal (x/form-head form) "alien-deps-index"))
+        (fail label "expected an (alien-deps-index ...) form; delete that cache entry and fetch again")
+        (let* ((parts (index-clauses label (args form) (map) nil))
+               (m (at parts 0))
+               (_f (check-format label m))
+               (sha (one-text label (required label m "sha256") "sha256"))
+               (files (validate-tree-entries label (index-files-loop label (at parts 1) nil))))
+          (cond
+            ((not (hex64-p sha)) (fail label "expected a 64-hex index hash; delete that cache entry and fetch again"))
+            ((not (equal (tree-hash files) sha))
+             (fail label (cat "expected the index records to hash to " sha ", found " (tree-hash files)
+                              "; the cache entry is corrupt, so delete it and fetch again")))
+            (t (put (put (map) "sha256" sha) "files" files)))))))
+
+  ;; Turns library-relative .aln paths into module records, rejecting components the compiler could not name.
+  (def- modules-loop ((label str) (lib str) (paths (list str)) (acc (list any))) -> (list any)
+    (if (null paths) (sort-by-key (reverse acc) "module")
+      (let ((p (car paths)) (prefix (cat lib "/")))
+        (if (not (and (s/starts-with p prefix) (s/ends-with p ".aln") (fx> (len p) (fx+ (len prefix) 4))))
+          (modules-loop label lib (cdr paths) acc)
+          (let* ((rel (sub p (len prefix) (fx- (len p) 4)))
+                 (comps (s/split-char rel 47)))
+            (if (not (module-components-p comps))
+              (fail label (cat "expected module components of a lowercase letter, then lowercase letters, digits, or underscores, found '"
+                               (clean-diag p) "'; rename the module file"))
+              (modules-loop label lib (cdr paths)
+                            (cons (put (put (map) "path" p) "module" (string-join comps ".")) acc))))))))
+
+  ;; True when every module component is nameable.
+  (def- module-components-p ((comps (list str))) -> bool
+    (cond ((null comps) t) ((component-p (car comps)) (module-components-p (cdr comps))) (t nil)))
+
+  ;; Lists the modules a library directory exposes, ignoring everything outside it and every non-.aln file.
+  (def package-modules ((label str) (lib str) (paths (list str))) -> (list any)
+    (modules-loop label lib paths nil))
+
+  ;; Rejects modules that escape the declared namespace, naming the first few so the author can move them.
+  (def- check-module-namespace ((label str) (ns str) (modules (list any)) (bad (list str))) -> bool
+    (cond
+      ((null modules)
+       (if (null bad) t
+         (fail label (cat "expected every module inside namespace " ns ", found "
+                          (string-join (reverse bad) ", ")
+                          " outside it; move those modules under the namespace or rename it"))))
+      ((fx>= (length bad) 8) (check-module-namespace label ns nil bad))
+      (t
+       (let ((mod (ms (car modules) "module")))
+         (check-module-namespace label ns (cdr modules)
+                                 (if (or (equal mod ns) (s/starts-with mod (cat ns "."))) bad (cons mod bad)))))))
+
+  ;; Rejects listed license or generated files that the tree does not carry.
+  (def- check-listed-files ((label str) (field str) (wanted (list str)) (paths (list str))) -> bool
+    (cond
+      ((null wanted) t)
+      ((str-in-p (car wanted) paths) (check-listed-files label field (cdr wanted) paths))
+      (t (fail label (cat "expected the " field " file '" (car wanted)
+                          "' inside the package tree, found no such file; commit it or fix the manifest")))))
+
+  ;; Checks a package manifest against its tree paths and returns its modules. A dependency must expose at
+  ;; least one module in a declared namespace; a root with no modules needs no namespace at all.
+  (def validate-package-files ((label str) (manifest any) (paths (list str)) (dependency-p bool)) -> (list any)
+    (let* ((modules (package-modules label (ms manifest "lib") paths))
+           (ns (ms manifest "namespace")))
+      (cond
+        ((and dependency-p (not (str-in-p "alien.sexp" paths)))
+         (fail label "expected alien.sexp at the package root, found none; the source or subdir points at the wrong directory"))
+        ((and dependency-p (fx= (len ns) 0))
+         (fail label "expected a (namespace ...) in a dependency, found none; the package author has to declare one"))
+        ((and dependency-p (null modules))
+         (fail label (cat "expected at least one module under " (ms manifest "lib") "/, found none; the source or subdir points at the wrong directory")))
+        ((and (pairp modules) (fx= (len ns) 0))
+         (fail label "expected a (namespace ...) because the library directory exposes modules, found none; declare the namespace those modules live in"))
+        (t
+         (let* ((_l (check-listed-files label "license" (mget manifest "license-files") paths))
+                (_g (check-listed-files label "generated" (mget manifest "generated") paths))
+                (_n (if (fx> (len ns) 0) (check-module-namespace label ns modules nil) t)))
+           modules)))))
+
+  ;; Rejects a namespace two packages share, or one the standard library already uses. Owners carry name and namespace.
+  (def- namespaces-loop ((owners (list any)) (stdlib (list str)) (seen any)) -> bool
+    (if (null owners) t
+      (let* ((o (car owners)) (ns (ms o "namespace")))
+        (cond
+          ((fx= (len ns) 0) (namespaces-loop (cdr owners) stdlib seen))
+          ((has seen ns)
+           (error (cat "namespace collision: packages '" (get seen ns) "' and '" (ms o "name") "' both declare namespace "
+                       ns ", so they cannot be used together; one package has to rename its namespace")))
+          ((stdlib-name-p ns stdlib)
+           (error (cat "package '" (ms o "name") "': expected a namespace the standard library does not use, found "
+                       ns "; rename the package namespace")))
+          (t (namespaces-loop (cdr owners) stdlib (put seen ns (ms o "name"))))))))
+
+  ;; True when a namespace matches a standard library top-level name after case folding.
+  (def- stdlib-name-p ((ns str) (tops (list str))) -> bool
+    (cond ((null tops) nil)
+          ((equal (ascii-lower ns) (ascii-lower (car tops))) t)
+          (t (stdlib-name-p ns (cdr tops)))))
+
+  ;; Checks namespace uniqueness across the graph, including the root and the standard library when one is known.
+  (def check-namespaces ((owners (list any)) (stdlib (list str))) -> bool
+    (namespaces-loop owners stdlib (map)))
+
+  ;; Claims one package's modules in the case-folded module map.
+  (def- claim-modules ((owner str) (modules (list any)) (seen any)) -> any
+    (if (null modules) seen
+      (let* ((mod (ms (car modules) "module")) (folded (ascii-lower mod)))
+        (if (has seen folded)
+          (error (cat "module collision: packages '" (get seen folded) "' and '" owner "' both expose module "
+                      mod " after case folding; one package has to rename its namespace or module"))
+          (claim-modules owner (cdr modules) (put seen folded owner))))))
+
+  ;; Claims modules owner by owner.
+  (def- module-collisions-loop ((owners (list any)) (seen any)) -> bool
+    (if (null owners) t
+      (module-collisions-loop (cdr owners)
+                              (claim-modules (ms (car owners) "name") (mget (car owners) "modules") seen))))
+
+  ;; Checks that no two packages expose the same module name after case folding.
+  (def check-module-collisions ((owners (list any))) -> bool
+    (module-collisions-loop owners (map)))
+
+  ;; Renders grant entries in consumer order.
+  (def- grants-render ((grants (list any)) (acc (list str))) -> str
+    (if (null grants) (string-join (reverse acc) " ")
+      (grants-render (cdr grants)
+                     (cons (cat "(" (ms (car grants) "consumer") " " (caps-render (mget (car grants) "caps")) ")") acc))))
+
+  ;; Renders one locked package with its fields in fixed order.
+  (def- lock-package-render ((p any)) -> str
+    (cat "  (package\n"
+         "    (name " (ms p "name") ")\n"
+         "    (version " (x/quote-string (ms p "version")) ")\n"
+         "    (namespace " (ms p "namespace") ")\n"
+         "    (lib " (x/quote-string (ms p "lib")) ")\n"
+         "    (license " (x/quote-string (ms p "license")) ")\n"
+         "    " (source-render (mget p "source")) "\n"
+         (if (fx> (len (ms p "commit")) 0) (cat "    (commit " (x/quote-string (ms p "commit")) ")\n") "")
+         "    (sha256 " (x/quote-string (ms p "sha256")) ")\n"
+         (if (mget p "override") "    (override t)\n" "")
+         "    (caps " (caps-render (mget p "caps")) ")\n"
+         "    (ceiling " (caps-render (mget p "ceiling")) ")\n"
+         "    (grants " (grants-render (mget p "grants") nil) ")\n"
+         "    (deps" (if (null (mget p "deps")) "" (cat " " (string-join (mget p "deps") " "))) "))\n"))
+
+  ;; Renders locked packages, already sorted by name.
+  (def- lock-packages-render ((pkgs (list any)) (acc (list str))) -> str
+    (if (null pkgs) (bytes-concat (reverse acc))
+      (lock-packages-render (cdr pkgs) (cons (lock-package-render (car pkgs)) acc))))
+
+  ;; Renders the byte-stable lockfile: sorted packages, fixed field order, no timestamps or absolute paths.
+  (def render-lock ((lock any)) -> str
+    (let ((root (mget lock "root")) (tc (mget lock "toolchain")))
+      (cat ";; Generated by alien-deps. Do not edit; run \"alien-deps lock\" or \"alien-deps update\".\n"
+           "(alien-lock\n"
+           "  (format 1)\n"
+           "  (root (name " (ms root "name") ")"
+           (if (fx> (len (ms root "namespace")) 0) (cat " (namespace " (ms root "namespace") ")") "")
+           (if (fx> (len (ms root "lib")) 0) (cat " (lib " (x/quote-string (ms root "lib")) ")") "")
+           " (caps " (caps-render (mget root "caps")) "))\n"
+           (if (null tc) ""
+             (cat "  (toolchain (version " (x/quote-string (ms tc "version")) ")"
+                  (if (fx> (len (ms tc "rev")) 0) (cat " (rev " (x/quote-string (ms tc "rev")) ")") "")
+                  ")\n"))
+           (lock-packages-render (sort-by-key (mget lock "packages") "name") nil)
+           ")\n")))
+
+  ;; Renders cache index file lines for a sorted tree.
+  (def- index-files-render ((files (list any)) (acc (list str))) -> str
+    (if (null files) (bytes-concat (reverse acc))
+      (let ((e (car files)))
+        (index-files-render (cdr files)
+          (cons (cat "  (file (path " (x/quote-string (ms e "path")) ") (mode " (x/quote-string (ms e "mode"))
+                     ") (size " (str (mget e "size")) ") (sha256 " (x/quote-string (ms e "sha256")) "))\n") acc)))))
+
+  ;; Renders a cache index. Nothing in it carries a timestamp, a hostname, or an absolute path.
+  (def render-index ((sha str) (files (list any))) -> str
+    (cat "(alien-deps-index\n  (format 1)\n  (sha256 " (x/quote-string sha) ")\n"
+         (index-files-render files nil)
+         ")\n")))

@@ -1,8 +1,9 @@
 # alien-deps: design for a source package manager
 
-Status: experimental design, format 1 draft. Nothing here is stable yet.
-Names, fields, and command spelling may change before a first release, and
-a package that works with this draft may need manifest edits later.
+Status: experimental v1, format 1 draft. The CLI in `src/` implements this
+design and its tests exercise the limits described here, but nothing is
+stable yet. Names, fields, and command spelling may change before a first
+release, and a package that works today may need manifest edits later.
 
 ## Why this exists
 
@@ -40,10 +41,14 @@ official endorsement implied by using the format.
   then prints deterministic `--lib-dir` flags for the compiler. The
   compiler does not change, and using the tool needs no compiler change.
 - Locking and fetching never run install scripts, build hooks, Git
-  hooks, or any code from a dependency. Git is the only external program
-  those commands call. The separate `check` command does invoke the
-  Alien compiler on dependency source, macros included, and the trust
-  section below is explicit about what that means.
+  hooks, or any code from a dependency. The CLI is Pure Alien, and Git is
+  its only external fetch dependency. A few ordinary system utilities
+  fill gaps in the language around Git -- `/usr/bin/env` to scrub Git's
+  environment, `timeout` to bound work that can hang, and `rmdir` for
+  staging a run owns -- and the fetching section says exactly what each
+  one does. The separate `check` command does invoke the Alien compiler
+  on dependency source, macros included, and the trust section below is
+  explicit about what that means.
 - Locked builds work offline from a warm cache and fail rather than
   resolving or fetching anything new.
 
@@ -69,21 +74,27 @@ What the tool can do is still worth having:
   package's effective ceiling and who granted what, and reviewing the
   lockfile diff shows the whole picture.
 - `alien-deps check` compiles every module of a package on its own with
-  exactly its declared capabilities. This catches effectful code that a
-  consumer build would miss, because the compiler shakes out unused
-  functions before its capability pass. We verified that behavior
-  directly: a library with an unused file-reading function passes a
-  consumer build under `--caps io` and fails its isolated check under
-  `--caps none`. One verified case is not a coverage proof for private,
-  unreachable, macro-generated, or re-exported code, and the tests treat
-  those shapes separately rather than assuming the check sees everything.
+  exactly its declared capabilities. This catches some effectful code
+  that a consumer build would miss, because the compiler shakes out
+  unused functions before its capability pass. The test suite now pins
+  down where that help ends, shape by shape. An exported file-reading
+  function that no consumer calls still fails the isolated check under
+  `--caps none`, since the export keeps it alive when its own module
+  compiles alone, even though a consumer build under `--caps io` shakes
+  it out and passes. Make the same reader private and unreachable,
+  though, and the check passes it; the compiler shakes the function out
+  even in isolation, because nothing roots it. That dead code can't run
+  as written, but the result means the check is a compilation, not a
+  textual audit of everything in the source. Macros sit outside it for
+  a different reason, which the paragraphs below spell out.
 
 Checking is compilation, and compilation runs macros. A macro body runs
 at compile time in the compiler's sandbox under `--caps none`, with the
 compiler's own expansion depth, step, and memory budgets, so the macro
 itself cannot read your disk. It can still burn the CPU those budgets
 allow, and compiler bugs are in scope the way they are for any source you
-compile. `check` adds a per-module timeout and nothing stronger.
+compile. `check` adds a 60-second timeout per module and nothing
+stronger.
 
 The deeper macro limit is about output, not execution. A macro's result
 is source code in your program. A macro from a package that declares no
@@ -91,7 +102,11 @@ capabilities can expand into a file read at the call site, and that read
 is checked against the calling function's capabilities, not the defining
 package's. If your function already holds `!fs-ro`, the expansion
 compiles. The isolated check sees only a macro definition, which is pure,
-so it passes. We verified this case too.
+so it passes. The tests confirm exactly that sequence -- a package
+declaring `none` exports a macro that expands into `read-file`, its
+isolated check passes, and a consumer call site holding `!fs-ro` compiles
+the expansion -- so you'd be wrong to read a clean check as evidence that
+a package's macros stay pure in your program.
 
 Pinning has a first-use caveat as well. The first `lock` trusts whatever
 the ref points at that day; the hash then makes every later change
@@ -101,10 +116,12 @@ HTTPS or SSH to that host gives you. Review the tree when you first lock
 it, not just the manifest line.
 
 So the honest summary is: declarations and isolated checks catch
-accidents, drift, and undeclared effects in ordinary functions. They do
-not contain a hostile dependency, and a macro-using dependency deserves
-the same review as code you paste into your own tree. Pinning by commit
-and hash, plus re-verifying the cache before every use, means the code
+accidents, drift, and undeclared effects in the code a compilation
+actually keeps, exported functions included. They miss private
+unreachable functions and the code a macro will eventually generate, they
+do not contain a hostile dependency, and a macro-using dependency
+deserves the same review as code you paste into your own tree. Pinning
+by commit and hash, plus re-verifying the cache before every use, means the code
 you reviewed is the code you keep building. That is the real protection
 v1 offers.
 
@@ -176,7 +193,12 @@ graph: module names would need aliasing the compiler does not have.
 
 `alien.sexp` is data, never code. The parser accepts lists, symbols,
 strings with `\"`, `\\`, `\n`, and `\t` escapes, non-negative integers,
-and semicolon comments. Limits are part of the format: at most 256 KiB,
+and semicolon comments. The bytes written inside a string must be
+printable ASCII, so a raw control byte or a non-ASCII byte there is a
+parse error rather than something the schema has to guess about later;
+the escapes above are the only way to spell the few controls format 1
+allows, and field checks still reject them where they make no sense, in a
+URL or a path for example. Limits are part of the format: at most 256 KiB,
 32 levels of nesting, and 100,000 atoms, with symbols restricted to
 printable ASCII without quotes, parentheses, or semicolons. Unknown
 fields, duplicate fields, and duplicate dependency names are errors
@@ -257,12 +279,14 @@ Field rules:
   version. `toolchain` belongs to a root manifest and records the Alien
   version, and optionally the exact `alienlang/alien` commit it replaces
   `ALIEN_REV` with. The tool does not download or build a compiler in v1,
-  because prebuilt release tarballs and reusable CI are separate topology
-  prerequisites with their own trust story. It also cannot prove that a
-  version and a revision agree, since it has no compiler release index.
-  What it can do is check constraints against the declared version,
-  compare a supplied compiler binary's `--version` when that binary
-  reports a release, and print the pinned revision for CI with
+  because prebuilt release tarballs have their own trust story. The
+  reusable workflow in [ci.md](ci.md) builds the pinned toolchain instead,
+  and that document is plain about the parts that haven't run on GitHub
+  yet. The tool also cannot prove that a version and a revision
+  agree, since it has no compiler release index. What it can do is check
+  constraints against the declared version, compare a supplied compiler
+  binary's `--version` when that binary reports a release, and print the
+  pinned revision for CI with
   `alien-deps toolchain-rev`.
 - A dependency has exactly one source. `(git "URL")` takes either
   `(ref "v0.1.0")` for a tag or branch you expect to update from, or
@@ -272,26 +296,37 @@ Field rules:
   tags peeled to their commit. Revisions are 40 hex characters; SHA-256
   Git repositories are not supported in v1. `(subdir "pkg")` names a
   package inside a larger repository, and the package tree is exactly
-  that subdirectory. `(max-caps ...)` grants a capability ceiling and
-  defaults to `none`.
+  that subdirectory. A path source stands on its own, so it can't carry
+  `subdir`, `ref`, or `rev` beside it; point the path at the package
+  directory itself instead, which keeps one spelling for one package.
+  `(max-caps ...)` grants a capability ceiling and defaults to `none`.
 - Paths inside a package, meaning `lib`, `subdir`, `license-files`, and
   `generated`, must stay inside it: relative, no `..` or `.` components,
-  no absolute or drive-qualified forms. Containment is checked on the
-  written path and again on the materialized tree, where symlinks are
-  already forbidden.
+  no absolute or drive-qualified forms. They go through the same portable
+  tree-path check the fetching section describes, so a manifest can't name
+  a library directory that materializing the tree would then reject.
+  Containment is checked on the written path and again on the
+  materialized tree, where symlinks are already forbidden.
 - Local sources belong to the root alone. `(path "../x")` is relative to
   the root manifest directory, and `file://` Git URLs are likewise
   root-only. A transitive dependency cannot name a directory on your
   disk, because its relative paths would have no honest anchor and enough
   `..` components can walk anywhere. If you need a local copy of something
-  transitive, a root override says so explicitly.
+  transitive, a root override says so explicitly. An override also
+  rescues the opposite shape, where an intermediate package wrote a local
+  source of its own: the root's source replaces that requirement entirely,
+  so the tool never reads or fetches the transitive local spelling and
+  doesn't reject the graph for carrying one.
 - `(overrides ...)` at the root replaces the source of every requirement
   for that name in the graph. An override changes where a package comes
-  from, never what it's allowed to declare: edge grants still apply, and
-  the lockfile marks the package as overridden. Overrides exist so a
-  diamond conflict has an explicit, reviewable answer instead of a clever
-  one. An override for a package that is not in the graph is an error,
-  since it's almost certainly a leftover.
+  from, never what it's allowed to declare, so an override can't carry
+  `max-caps` at all; the schema rejects the field instead of quietly
+  ignoring a grant somebody thought they'd written. Edge grants still
+  apply, they still intersect across consumers, and the lockfile marks the
+  package as overridden. Overrides exist so a diamond conflict has an
+  explicit, reviewable answer instead of a clever one. An override for a
+  package that is not in the graph is an error, since it's almost
+  certainly a leftover.
 - A dependency's own `toolchain` and `overrides` are ignored while it's a
   dependency. The same repository has to work as a root when its authors
   build it and as a dependency when you do, and your root manifest is the
@@ -302,23 +337,34 @@ Git URLs are allowlisted by scheme: `https://`, `ssh://`, and root-only
 transports, which would turn a manifest into command execution, URLs that
 begin with a dash, which could be read as options, and embedded
 credentials in HTTPS userinfo, which would put tokens into manifests and
-lockfiles. The tool also passes `--end-of-options`, restricts Git's own
-protocol list, and runs Git with a scrubbed environment and configuration:
-inherited `GIT_*` variables are dropped, system and global config are
-ignored unless you opt back in for private repositories, and hooks,
-fsmonitor, and credential prompts stay off. URL rewriting and proxy or SSH
-commands from somebody's global config therefore cannot redirect a fetch
-by default. Transitive HTTPS and SSH sources can still name hosts inside
-your network, which is worth remembering before the first lock of a graph
+lockfiles. A URL carries no query and no fragment either. Neither names
+a different repository in any way Git needs, and a query string is exactly
+where a token would otherwise end up committed; refusing both keeps the
+written URL a plain, reviewable identity for the source. The tool also
+passes `--end-of-options`, restricts Git's own protocol list, and runs
+Git with a scrubbed environment and configuration. Alien has no
+exec-with-environment builtin, so the tool reads its own environment
+through `/usr/bin/env` and launches Git through `/usr/bin/env` as well,
+dropping every inherited `GIT_*` variable by name and setting
+the few variables it means to set. System and global config are ignored
+unless you opt back in for private repositories, and hooks, fsmonitor, and
+credential prompts stay off. URL rewriting and proxy or SSH commands from
+somebody's global config therefore cannot redirect a fetch by default.
+Transitive HTTPS and SSH sources can still name hosts inside your
+network, which is worth remembering before the first lock of a graph
 you have not read; after that, locked fetching uses only the sources the
 lockfile records.
 
 ## Lockfile format
 
-`alien.lock` is generated, committed, and byte-stable. The same graph
-always produces the same bytes: packages sorted by name, fields in a
-fixed order, no timestamps, no absolute paths, no cache locations, LF
-endings, and one quoting rule for strings.
+`alien.lock` is generated, committed, and byte-stable, and the same strict
+parser that reads manifests reads it back, printable-ASCII strings
+included. The same graph always produces the same bytes: packages sorted
+by name, fields in a fixed order, no timestamps, no absolute paths, no
+cache locations, LF endings, and one quoting rule for strings. A
+`file://` source is the one apparent exception to the absolute-path rule,
+since the URL you wrote is recorded as written, which is another reason
+local sources belong to the root alone.
 
 ```lisp
 ;; Generated by alien-deps. Do not edit; run "alien-deps lock" or "alien-deps update".
@@ -342,14 +388,31 @@ endings, and one quoting rule for strings.
 ```
 
 The lockfile records the root's own namespace, library, and capabilities,
-each package's declared and effective capabilities with grant provenance,
-whether a package arrived by override, and the dependency edges. Locked
-commands check the manifest against it in a defined order: the root
-fields and toolchain first, then every direct requirement and override
-source, then reachability, meaning every locked package must be reachable
-from the root through recorded edges and nothing reachable may be missing.
-Any disagreement is an error telling you to run `lock`; locked commands
-never repair the lockfile.
+then one entry per package that's complete enough to build from without
+guessing. Every package carries `(lib "...")`, because `lib-dirs`
+shouldn't have to trust a default or reopen a manifest to find the
+modules its hash already pins. A package the root overrode also carries
+`(override t)`, right after its hash, while ordinary packages omit the
+field entirely; the marker is what lets a locked command insist that the
+locked source is the override, and that every override in the manifest
+still has a package to explain. `(deps ...)` holds dependency names alone,
+sorted, as in `(deps shared)` or `(deps)` when there are none. The names
+are enough, since each named package has its own locked entry and the
+grants on that entry say who allowed what, and repeating sources on every
+edge would only give the file more ways to disagree with itself. Declared
+capabilities, the effective ceiling, and grant provenance complete the
+entry, and a path package simply has no `(commit ...)` line.
+
+Locked commands check the manifest against the lockfile in a defined
+order: the root fields and toolchain first, then every direct requirement
+and override source, then reachability, meaning every locked package must
+be reachable from the root through recorded edges and nothing reachable
+may be missing. Any disagreement is an error telling you to run `lock`;
+locked commands never repair the lockfile. A malformed lockfile stops
+`lock` and `update` too, which might surprise you the first time you hit
+it. Regenerating over a file the tool can't parse would quietly drop the
+pins that make refs safe, so the tool makes you look at it. Move it aside
+yourself when you really mean to start over.
 
 The content hash covers the whole package tree, not just the library
 directory, so a changed license or a swapped fixture is as visible as a
@@ -378,9 +441,12 @@ or rev, same subdir, because v1 does no URL normalization and pretending
 two spellings are one repository is how surprises start. Otherwise
 resolution stops and prints both requirement chains, for example
 `my-app -> a -> shared` against `my-app -> b -> shared`, with the two
-sources and the override line that would settle it. Cycles, a package
-depending on itself, and a dependency on the root's name are all errors
-that name the chain.
+sources and the override line that would settle it. A name the root
+overrode is exempt from that agreement check, because none of the original
+spellings will be used; the override replaces them whether they conflict
+with each other or name a local directory, while every consumer's grant
+still counts. Cycles, a package depending on itself, and a dependency on
+the root's name are all errors that name the chain.
 
 There is no version backtracking because there is nothing to backtrack
 over: no registry lists versions, and a Git ref names one commit. Adding
@@ -431,18 +497,43 @@ a shared cache. Bare mirrors get their configuration from the tool on
 every use rather than being trusted as found, so a planted mirror config
 cannot add hooks or rewrites to a later fetch.
 
+Git remains the only external fetch dependency, but gaps in the language
+mean small system utilities do the surrounding work, and it's worth being
+plain about which ones. The tool launches Git through
+`/usr/bin/env` for the scrubbed environment described earlier, because
+Alien has no exec-with-environment builtin. The `timeout` utility bounds
+the work that could otherwise hang: each remote-facing Git call, meaning
+each `ls-remote` and each fetch attempt, gets 300 seconds, the `check`
+command gives each module 60 seconds, and a compiler version query gets
+30. Local mirror reads aren't wrapped, since they don't wait on a network.
+When `timeout` is missing, the tool refuses a fetch or a check rather
+than running a hostile remote or macro without a bound. Failing closed
+is the point, and on a machine that doesn't ship GNU `timeout` you'll need
+coreutils somewhere the tool searches before those commands will work.
+
+Directory removal is the other gap. Alien has no directory-removal
+builtin, so the tool unlinks the files and links inside staging it created
+itself and then calls `rmdir` on the emptied directories. It never touches
+another run's staging that way. A missing `rmdir` only leaves that staging
+behind, where later runs ignore it, so the failure is messier rather than
+unsafe. The tool looks for Git, `timeout`, and `rmdir` in `/usr/bin`,
+`/bin`, and `/usr/local/bin` first, then in the absolute entries of `PATH`,
+which keeps a relative `PATH` entry from letting the current directory
+pick the program.
+
 Fetching a Git dependency never checks out a working tree. The tool
 fetches into the bare mirror, asking first for the exact commit at depth
 one when it needs a locked or revision-pinned commit, since that bounds
 how much history a dependency can make you download. Servers that refuse
 unadvertised commits get a fallback fetch of branches and tags, and the
-design does not pretend that path is size-bounded; a fetch timeout and
-the tree limits below are what v1 has. Ref resolution reads
-`git ls-remote` for the one tag or branch asked for. The tool then reads
-the commit's tree with `git ls-tree`, validates every entry and the blob
-sizes, and only then reads blobs with `git cat-file`. That path runs no
-hooks, applies no smudge or clean filters, expands no export
-substitutions, and follows no submodules or large-file pointers. A path
+design does not pretend that path is size-bounded; the 300-second timeout
+on each fetch attempt and the tree limits below are what v1 has. Ref
+resolution reads `git ls-remote` for the one tag or branch asked for. The
+tool then reads the commit's tree with `git ls-tree`, validates every
+entry and the blob sizes, and only then reads blobs with `git cat-file`.
+That path runs no hooks, applies no smudge or clean filters, and expands
+no export substitutions. It follows no submodules or large-file pointers
+either. A path
 dependency goes through the same validation by walking the directory with
 `lstat`, never following links.
 
@@ -453,9 +544,11 @@ Validation rejects, with the offending path in the message:
   package does not need any of them, and several are classic ways out of a
   directory.
 - Paths that are not printable ASCII, plus absolute paths, `..` or `.`
-  components, empty components, backslashes, colons, control characters,
-  trailing dots or spaces in a component, Windows reserved names, and
-  paths over 240 bytes or components over 100. ASCII-only paths are a real
+  components, empty components, backslashes, control characters, and the
+  characters Windows won't take in a file name at all: `<`, `>`, `:`, `"`,
+  `|`, `?`, and `*`. A leading space, a trailing dot or space in a
+  component, Windows reserved names, and paths over 240 bytes or
+  components over 100 round out the list. ASCII-only paths are a real
   restriction, and v1 takes it knowingly: case folding and Unicode
   normalization differ across filesystems, and portable source should not
   depend on them.
@@ -498,9 +591,11 @@ change what compiles, and no user-space cache layout fixes that.
 Every command takes `--project DIR` (default the current directory),
 `--cache DIR`, `--offline`, `--stdlib DIR`, and `--alien PATH` where a
 compiler matters. Locked commands are simply what `fetch`, `verify`,
-`check`, and `lib-dirs` are: they require `alien.lock`, they never edit
-it, and `--locked` is accepted as the explicit spelling for scripts that
-want to say it out loud.
+`check`, `lib-dirs`, and `caps` are: they require `alien.lock`, they never
+edit it, and `--locked` is accepted as the explicit spelling for scripts
+that want to say it out loud. `caps` is in that list on purpose, since a
+capability union computed from a manifest alone would quietly resolve a
+graph nobody had locked or reviewed.
 
 - `alien-deps lock` resolves the manifest, materializes what it resolved,
   and writes `alien.lock` atomically.
@@ -521,15 +616,22 @@ want to say it out loud.
   module in place would let siblings shadow imports in ways the real build
   never sees. Imported dependency code is present, so a package that calls
   an effectful dependency function must declare those effects itself,
-  which is the behavior you want.
+  which is the behavior you want. Each module gets 60 seconds, and the
+  trust section's limits apply in full: private unreachable functions and
+  macro expansions aren't seen by this command, however clean its output
+  looks.
 - `alien-deps lib-dirs` prints the `--lib-dir` flags for a build, one
   `--lib-dir PATH` per line by default, or one shell-quoted line with
   `--shell`. With `--entry FILE` it also checks that nothing beside the
   entry file shadows a package namespace, since the entry directory wins
   over every library root and namespace uniqueness alone cannot see that.
-- `alien-deps caps` prints the union of capabilities the graph declares,
-  in `--caps` spelling.
-- `alien-deps toolchain-rev` prints the pinned Alien revision for CI.
+- `alien-deps caps` prints the union of capabilities the locked graph
+  declares, in `--caps` spelling. It requires `alien.lock` and checks the
+  root manifest against it, but it doesn't need the cache, since the
+  lockfile already records every declaration.
+- `alien-deps toolchain-rev` prints the pinned Alien revision for CI,
+  straight from the root manifest, so CI can learn which compiler to build
+  before it has a cache or even a lockfile check to run.
 
 `--offline` forbids the network outright. Path dependencies, a warm cache,
 and commits already in a bare mirror still work, since none of them need
@@ -568,7 +670,9 @@ first-class:
 - Corruption: a cache entry whose files do not match its index or the
   lockfile hash, or a path dependency that drifted under a locked build.
   Locked and offline runs stop; an unlocked `lock` may replace a cache
-  entry after saying so.
+  entry after saying so. A malformed lockfile stops even `lock`, as the
+  lockfile section explains, because that's the one file the tool mustn't
+  silently throw away.
 - Yanked releases do not exist without a registry. Deleting a tag does
   not break anyone whose cache holds the tree or whose remote still serves
   the commit, and when the commit is truly unservable the error is the
@@ -584,8 +688,9 @@ Given the same manifest, lockfile, toolchain, and cache location, the tool
 produces the same `--lib-dir` ordering and the same source bytes on any
 machine. A moved cache changes the literal paths, of course, and a path
 dependency needs either the sibling directory or a warm cache. Nothing in
-the lockfile or the cache index carries a timestamp, a hostname, a
-username, or an absolute path. Path dependencies record the path as
+the lockfile or the cache index carries a timestamp, a hostname, or a
+username, and the only absolute path a lockfile can hold is one you wrote
+yourself inside a `file://` URL. Path dependencies record the path as
 written in the manifest, which is relative, plus the content hash that
 actually pins them. File modes on disk are fixed, ordering is sorted by
 bytes rather than locale, and the hash input is defined exactly so an

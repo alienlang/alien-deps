@@ -2,13 +2,16 @@
 # Pin your upstream Alien checkout via ALIEN_DIR (matching ALIEN_REV).
 
 ALIEN_DIR ?= ../alien
-ALIEN_BIN_DIR := $(ALIEN_DIR)/build
+# A checkout keeps binaries in build/; a release toolchain keeps them in bin/.
+ALIEN_BIN_DIR := $(if $(wildcard $(ALIEN_DIR)/build/alien),$(ALIEN_DIR)/build,$(ALIEN_DIR)/bin)
 ALIEN_LIB_DIR := $(ALIEN_DIR)/lib
 ALIEN_RUN := $(ALIEN_BIN_DIR)/alien-run
 ALIEN_FMT := $(ALIEN_BIN_DIR)/alien-fmt
 CHECK_HEAD ?= HEAD
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
 
-.PHONY: install-hooks check test
+.PHONY: install-hooks check test build install
 
 # Atomically install immutable trusted hooks, all 5 Alien toolchain binaries, Alien lib/,
 # and tools/scripts/ into <git-common-dir>/alien-trusted-hooks.d/v-<sha256-16>, verify
@@ -171,6 +174,59 @@ check:
 	git -c core.hooksPath=/dev/null ls-files -z ':(icase)*.aln' ':(icase)*.als' | \
 	  xargs -0 sh -c 'fmt="$$1"; shift; if [ "$$#" -gt 0 ]; then "$$fmt" --check -- "$$@"; fi' _ "$(ALIEN_FMT)"
 
-# Starter test target: extend with your repository's Pure-Alien test suite.
-test: check
-	@echo "[OK] starter test suite passed (add repository tests to Makefile test: target)"
+# Compile-check the CLI and prove the parser and core stay pure under --caps none.
+build:
+	@set -eu; \
+	if [ ! -x "$(ALIEN_BIN_DIR)/alien" ]; then \
+	  echo "build: missing $(ALIEN_BIN_DIR)/alien (set ALIEN_DIR to your alien checkout or toolchain)" >&2; \
+	  exit 1; \
+	fi; \
+	for m in deps_sexp deps_core; do \
+	  "$(ALIEN_BIN_DIR)/alien" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src --caps none --check-only --file "src/$$m.aln"; \
+	done; \
+	"$(ALIEN_BIN_DIR)/alien" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir src --check-only --file src/alien_deps.aln
+
+# The Pure-Alien suite generates its own fixtures (file:// Git repositories, no network).
+test: check build
+	@set -eu; \
+	if [ -f tests/run_tests.aln ]; then \
+	  ALIEN_DIR="$(abspath $(ALIEN_DIR))" ALIEN_BIN="$(abspath $(ALIEN_BIN_DIR))/alien" \
+	    ALIEN_RUN="$(abspath $(ALIEN_RUN))" ALIEN_LIB_DIR="$(abspath $(ALIEN_LIB_DIR))" \
+	    "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" tests/run_tests.aln; \
+	else \
+	  echo "test: tests/run_tests.aln is missing" >&2; \
+	  exit 1; \
+	fi
+
+# Compile the CLI to a native binary and install it under $(DESTDIR)$(BINDIR).
+# alien-run --build-only compiles the script and prints the binary's path instead of
+# running it. It refuses --no-cache, so the build gets a private temporary cache that
+# this recipe removes afterwards; nothing depends on whatever an earlier run cached.
+# The installed binary needs neither this source tree nor the Alien library to run,
+# although the check command still needs an Alien compiler, as docs/design.md explains.
+install:
+	@set -eu; \
+	if [ ! -x "$(ALIEN_RUN)" ] || [ ! -x "$(ALIEN_BIN_DIR)/alien" ]; then \
+	  echo "install: missing $(ALIEN_RUN) or $(ALIEN_BIN_DIR)/alien (set ALIEN_DIR to your alien checkout or toolchain)" >&2; \
+	  exit 1; \
+	fi; \
+	if [ ! -d "$(ALIEN_LIB_DIR)" ]; then \
+	  echo "install: missing $(ALIEN_LIB_DIR) (set ALIEN_DIR to your alien checkout or toolchain)" >&2; \
+	  exit 1; \
+	fi; \
+	if [ -z "$(BINDIR)" ]; then \
+	  echo "install: BINDIR is empty (set PREFIX or BINDIR to an install directory)" >&2; \
+	  exit 1; \
+	fi; \
+	STAGE=$$(mktemp -d "$${TMPDIR:-/tmp}/alien-deps-install-XXXXXX"); \
+	trap 'rm -rf "$$STAGE"' EXIT; \
+	trap 'rm -rf "$$STAGE"; exit 130' HUP INT TERM; \
+	BIN=$$("$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --cache-dir "$$STAGE/cache" \
+	  --build-only src/alien_deps.aln); \
+	if [ ! -f "$$BIN" ] || [ ! -x "$$BIN" ]; then \
+	  echo "install: alien-run --build-only did not print an executable binary path (found '$$BIN')" >&2; \
+	  exit 1; \
+	fi; \
+	install -d "$(DESTDIR)$(BINDIR)"; \
+	install -m 0755 "$$BIN" "$(DESTDIR)$(BINDIR)/alien-deps"; \
+	echo "[OK] Installed $(DESTDIR)$(BINDIR)/alien-deps"

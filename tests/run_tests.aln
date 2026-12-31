@@ -2221,6 +2221,142 @@
          (r (lock ctx proj)))
     (err-has "wide manifest reports missing first dependency" r (list "pkg-0" "missing-0"))))
 
+;; Builds n tiny path packages for wide-graph lockfile tests.
+(def- make-flat-pkgs-loop ((base str) (i i64) (n i64)) -> bool (!io !fs-ro !fs !exec !try)
+  (if (fx>= i n) t
+    (let* ((name (cat "p" (str i)))
+           (ns (cat "ns" (str i)))
+           (pd (j base name)))
+      (progn (sh/mkdir-p (j pd "lib"))
+             (wf (j pd "alien.sexp")
+                 (cat "(alien-package\n  (format 1)\n  (name " name ")\n  (namespace " ns
+                      ")\n  (version \"0.1.0\")\n  (license \"MIT\")\n  (lib \"lib\")\n  (caps none)\n)\n"))
+             (wf (j pd (cat "lib/" ns ".aln"))
+                 (cat "(module " ns " (export v) (def v () -> i64 " (str i) "))\n"))
+             (make-flat-pkgs-loop base (fx+ i 1) n)))))
+
+;; Builds n direct path dependency clauses pointing into ../pkgs.
+(def- flat-deps-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse acc) "")
+    (let ((name (cat "p" (str i))))
+      (flat-deps-loop (fx+ i 1) n (cons (dpath name (cat "../pkgs/" name) "") acc)))))
+
+;; Checks that lock and update refuse to publish a lockfile past the parser's atom limit.
+(def- t-unreadable-lock-refused ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((pkgs (j dir "pkgs"))
+         (_p (make-flat-pkgs-loop pkgs 0 4167))
+         (proj (j dir "app"))
+         (_m1 (write-root proj (root-manifest ctx "my-app"
+                                  (cat "  (deps\n" (flat-deps-loop 0 4166 nil) "  )\n"))))
+         (r1 (d ctx (list "lock" "--offline") proj nil))
+         (c1 (d ctx (list "caps" "--offline") proj nil))
+         (before (if (fx= (at r1 0) 0) (rf (j proj "alien.lock")) ""))
+         (_m2 (wf (j proj "alien.sexp")
+                  (root-manifest ctx "my-app"
+                    (cat "  (deps\n" (flat-deps-loop 0 4167 nil) "  )\n"))))
+         (r2 (d ctx (list "update" "--offline") proj nil))
+         (after (if (sh/exists-p (j proj "alien.lock")) (rf (j proj "alien.lock")) ""))
+         (_m3 (wf (j proj "alien.sexp")
+                  (root-manifest ctx "my-app"
+                    (cat "  (deps\n" (flat-deps-loop 0 4166 nil) "  )\n"))))
+         (c2 (d ctx (list "caps" "--offline") proj nil))
+         (fresh (j dir "fresh"))
+         (_mf (write-root fresh (root-manifest ctx "my-app"
+                                  (cat "  (deps\n" (flat-deps-loop 0 4167 nil) "  )\n"))))
+         (r3 (d ctx (list "lock" "--offline") fresh nil)))
+    (first-bad
+      (list (ok-ck "lock 4166 packages" r1)
+            (ok-ck "caps 4166 packages" c1)
+            (err-has "update refuses 4167-package lock past atom limit" r2
+                     (list "refused" "100000 atoms"))
+            (eq-ck "existing valid alien.lock preserved byte-for-byte" after before)
+            (ok-ck "preserved lockfile remains readable after revert" c2)
+            (err-has "fresh lock refuses 4167-package lock" r3 (list "refused" "100000 atoms"))
+            (ck (not (sh/exists-p (j fresh "alien.lock")))
+                "fresh lock wrote an unreadable alien.lock")))))
+
+;; Builds n synthetic lockfile package clauses for locked validation scaling checks.
+(def- flat-lock-pkgs-loop ((i i64) (n i64) (sha str) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse acc) "")
+    (let ((name (cat "p" (str i)))
+          (ns (cat "ns" (str i))))
+      (flat-lock-pkgs-loop (fx+ i 1) n sha
+        (cons (cat "  (package\n"
+                   "    (name " name ")\n"
+                   "    (version \"0.1.0\")\n"
+                   "    (namespace " ns ")\n"
+                   "    (lib \"lib\")\n"
+                   "    (license \"MIT\")\n"
+                   "    (source (path \"../pkgs/" name "\"))\n"
+                   "    (sha256 " (qs sha) ")\n"
+                   "    (caps none)\n"
+                   "    (ceiling none)\n"
+                   "    (grants (my-app none))\n"
+                   "    (deps))\n") acc)))))
+
+;; Inserts x into an ascending i64 list.
+(def- insert-i64 ((x i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list x))
+        ((fx<= x (car xs)) (cons x xs))
+        (t (cons (car xs) (insert-i64 x (cdr xs))))))
+
+;; Sorts a small list of i64 timings ascending.
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (insert-i64 (car xs) acc))))
+
+;; Measures one native offline caps invocation in nanoseconds.
+(def- time-caps-once ((bin str) (proj str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((t0 (sys-time-ns))
+         (r (x (list bin "caps" "--offline" "--project" proj)))
+         (t1 (sys-time-ns)))
+    (if (fx= (at r 0) 0) (fx- t1 t0)
+      (error (cat "locked-validation-scales: caps failed: " (show r))))))
+
+;; Collects k interleaved timing pairs for 500-package and 4000-package flat locks.
+(def- sample-caps-pairs ((bin str) (p500 str) (p4000 str) (k i64)
+                         (a500 (list i64)) (a4000 (list i64))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (cond
+    ((fx<= k 0) (vec a500 a4000))
+    ((fx= (fxand k 1) 0)
+     (let* ((d5 (time-caps-once bin p500))
+            (d4 (time-caps-once bin p4000)))
+       (sample-caps-pairs bin p500 p4000 (fx- k 1) (cons d5 a500) (cons d4 a4000))))
+    (t
+     (let* ((d4 (time-caps-once bin p4000))
+            (d5 (time-caps-once bin p500)))
+       (sample-caps-pairs bin p500 p4000 (fx- k 1) (cons d5 a500) (cons d4 a4000))))))
+
+;; Checks that locked validation on 4000 vs 500 flat packages scales sub-quadratically.
+(def- t-locked-validation-scales ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((sha (s/repeat "a" 64))
+         (p500 (write-root (j dir "lock-500")
+                 (root-manifest ctx "my-app"
+                   (cat "  (deps\n" (flat-deps-loop 0 500 nil) "  )\n"))))
+         (_l5 (wf (j p500 "alien.lock")
+                  (cat "(alien-lock\n  (format 1)\n  (root (name my-app) (caps io))\n"
+                       "  (toolchain (version " (qs (c-version ctx)) "))\n"
+                       (flat-lock-pkgs-loop 0 500 sha nil) ")\n")))
+         (p4000 (write-root (j dir "lock-4000")
+                  (root-manifest ctx "my-app"
+                    (cat "  (deps\n" (flat-deps-loop 0 4000 nil) "  )\n"))))
+         (_l4 (wf (j p4000 "alien.lock")
+                  (cat "(alien-lock\n  (format 1)\n  (root (name my-app) (caps io))\n"
+                       "  (toolchain (version " (qs (c-version ctx)) "))\n"
+                       (flat-lock-pkgs-loop 0 4000 sha nil) ")\n")))
+         (build-r (x (list (c-run ctx) "--lib-dir" (c-lib ctx) "--cache-dir" (j dir "build-cache")
+                           "--build-only" (c-cli ctx))))
+         (bin (s/trim (at build-r 1))))
+    (if (not (fx= (at build-r 0) 0))
+      (cat "locked-validation-scales: build-only failed: " (show build-r))
+      (let* ((_w1 (time-caps-once bin p500))
+             (_w2 (time-caps-once bin p4000))
+             (samples (sample-caps-pairs bin p500 p4000 7 nil nil))
+             (m500 (nth 3 (sort-i64 (at samples 0) nil)))
+             (m4000 (nth 3 (sort-i64 (at samples 1) nil))))
+        (ck (fx< m4000 (fx* m500 13))
+            (cat "locked validation scaled quadratically: 500=" (str (fx/ m500 1000000))
+                 "ms 4000=" (str (fx/ m4000 1000000)) "ms (limit < 13x)"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Registry, toolchain resolution, and the runner
 ;; ---------------------------------------------------------------------------
@@ -2297,6 +2433,8 @@
     "grant-only-change-reported"
     "root-lib-parent-symlink-rejected"
     "wide-manifest"
+    "unreadable-lock-refused"
+    "locked-validation-scales"
     "no-install-script-runs"
     "official-side-repository"))
 
@@ -2372,6 +2510,8 @@
       ((equal name "grant-only-change-reported") (t-grant-only-change-reported ctx dir))
       ((equal name "root-lib-parent-symlink-rejected") (t-root-lib-parent-symlink ctx dir))
       ((equal name "wide-manifest") (t-wide-manifest ctx dir))
+      ((equal name "unreadable-lock-refused") (t-unreadable-lock-refused ctx dir))
+      ((equal name "locked-validation-scales") (t-locked-validation-scales ctx dir))
       ((equal name "no-install-script-runs") (t-no-install-script ctx dir))
       ((equal name "official-side-repository") (t-official-side-repo ctx dir))
       (t (cat "no such test: " name))))

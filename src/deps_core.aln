@@ -777,12 +777,12 @@
           (t (lock-clauses label (cdr clauses) (put m head (car clauses)) pkgs))))))
 
   ;; Parses locked packages, rejecting a name that appears twice.
-  (def- lock-packages-loop ((label str) (clauses (list any)) (seen (list str)) (acc (list any))) -> (list any)
+  (def- lock-packages-loop ((label str) (clauses (list any)) (seen any) (acc (list any))) -> (list any)
     (if (null clauses) (sort-by-key (reverse acc) "name")
       (let ((p (parse-lock-package label (car clauses))))
-        (if (str-in-p (ms p "name") seen)
+        (if (has seen (ms p "name"))
           (fail label (cat "expected one locked entry for '" (ms p "name") "', found two; run alien-deps lock"))
-          (lock-packages-loop label (cdr clauses) (cons (ms p "name") seen) (cons p acc))))))
+          (lock-packages-loop label (cdr clauses) (put seen (ms p "name") t) (cons p acc))))))
 
   ;; Parses alien.lock. A malformed lockfile is an error even for lock itself, since regenerating over it would
   ;; quietly drop the pins that make refs safe.
@@ -801,7 +801,7 @@
                  "caps" (parse-caps label "caps" (args (required label rm "caps"))))))
           (put (put (put (map) "root" root)
                     "toolchain" (parse-toolchain label (if (has m "toolchain") (get m "toolchain") nil)))
-               "packages" (lock-packages-loop label (at parts 1) nil nil))))))
+               "packages" (lock-packages-loop label (at parts 1) (map) nil))))))
 
   ;; Registers one path or directory prefix in the case-folded map, rejecting collisions and file-directory clashes.
   (def- claim-path ((label str) (seen any) (p str) (kind str)) -> any

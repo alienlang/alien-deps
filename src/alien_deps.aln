@@ -1251,15 +1251,21 @@
                    (not (core/str-in-p update-name (record-keys packages "name" nil))))
               (error (cat "package '" update-name "': expected update to name a package in the graph, but it isn't there; check the name")))
              (t
-              (let ((lock (put (put (put (map) "root" (root-record root))
-                                    "toolchain" (mg (mg root "manifest") "toolchain"))
-                               "packages" packages)))
-                (progn (write-atomic "alien.lock" (join2 (ms ctx "project") "alien.lock")
-                                     (core/render-lock lock) 420)
-                       (print-graph-diff old-lock packages)
-                       (print (cat "locked " (str (length packages)) " package"
-                                   (if (fx= (length packages) 1) "" "s") " in alien.lock"))
-                       0)))))))
+              (let* ((lock (put (put (put (map) "root" (root-record root))
+                                     "toolchain" (mg (mg root "manifest") "toolchain"))
+                                "packages" packages))
+                     (rendered (core/render-lock lock))
+                     (checked (xa-try (lambda () (core/parse-lock "alien.lock" rendered)))))
+                (if (not (eq (at checked 0) 'ok))
+                  (error (cat "alien.lock: refused to write a lockfile that alien-deps cannot read back ("
+                              (s/trim (str (at checked 1)))
+                              "); reduce the dependency graph or split the project, keeping any existing alien.lock unchanged"))
+                  (progn (write-atomic "alien.lock" (join2 (ms ctx "project") "alien.lock")
+                                       rendered 420)
+                         (print-graph-diff old-lock packages)
+                         (print (cat "locked " (str (length packages)) " package"
+                                     (if (fx= (length packages) 1) "" "s") " in alien.lock"))
+                         0))))))))
 
 ;; A lockfile that disagrees with the manifest. Locked commands never repair it; they say what moved.
 (def- lock-mismatch ((msg str)) -> any
@@ -1322,16 +1328,16 @@
         (t (check-locked-overrides (cdr overrides) index))))))
 
 ;; Checks that locked override markers and root grants all have a manifest reason to exist.
-(def- check-locked-markers ((packages (list any)) (overrides any) (direct (list str)) (root-name str)) -> bool
+(def- check-locked-markers ((packages (list any)) (overrides any) (direct-set any) (root-name str)) -> bool
   (if (null packages) t
     (let ((pkg (car packages)))
       (cond
         ((and (mg pkg "override") (null (get-or overrides (ms pkg "name") nil)))
          (lock-mismatch (cat "package '" (ms pkg "name") "': expected a root override behind the locked marker, found none")))
         ((and (not (null (grant-from (mg pkg "grants") root-name)))
-              (not (core/str-in-p (ms pkg "name") direct)))
+              (not (has direct-set (ms pkg "name"))))
          (lock-mismatch (cat "package '" (ms pkg "name") "': expected a direct dependency behind the root grant, found none")))
-        (t (check-locked-markers (cdr packages) overrides direct root-name))))))
+        (t (check-locked-markers (cdr packages) overrides direct-set root-name))))))
 
 ;; Adds one consumer to the expected-consumer map for a dependency.
 (def- expect-edge ((m any) (the-name str) (consumer str)) -> any
@@ -1391,7 +1397,7 @@
          (direct (record-keys (mg manifest "deps") "name" nil))
          (_d (check-locked-direct (mg manifest "deps") index overrides (ms manifest "name")))
          (_o (check-locked-overrides (mg manifest "overrides") index))
-         (_m (check-locked-markers packages overrides direct (ms manifest "name")))
+         (_m (check-locked-markers packages overrides (core/index-by (mg manifest "deps") "name") (ms manifest "name")))
          (_g (check-locked-grants packages (expected-edges packages direct index (ms manifest "name") (map))))
          (_reach (check-reachability packages direct index (ms manifest "name"))))
     (put (put (put (map) "root" root) "lock" lock) "packages" packages)))

@@ -990,9 +990,9 @@
 
 ;; The conflict error: both chains, both sources as written, and the override that would settle it. Resolution
 ;; doesn't backtrack, because a diamond deserves an explicit answer instead of a clever one.
-(def- conflict-error ((the-name str) (chosen any) (chain (list str)) (src any)) -> any
+(def- conflict-error ((the-name str) (chosen-map any) (chosen any) (chain (list str)) (src any)) -> any
   (error (cat "package '" the-name "': expected one requirement for this name, found two different ones. "
-              (core/chain-render (mg chosen "chain")) " wants " (ms chosen "description") ", but "
+              (core/chain-render (chain-to chosen-map the-name nil)) " wants " (ms chosen "description") ", but "
               (core/chain-render chain) " wants " (core/source-description src)
               ". Settle it in the root manifest with (overrides (" the-name " " (source-clauses src)
               ")), or align the requirements")))
@@ -1019,42 +1019,46 @@
        (vec (car front) (vec (cdr front) nil))))
     (t nil)))
 
-;; Registers one requirement without fetching it. Cycles, self-dependencies, dependencies on the root, and
-;; conflicts all stop here, which means a diamond is settled from manifests alone before either side fetches.
-(def- register-one ((work any) (state any) (consumer str) (req any) (chain (list str))) -> any
+;; Reconstructs a root-to-node chain by following parent links in chosen (called only when reporting errors).
+(def- chain-to ((chosen any) (cur str) (acc (list str))) -> (list str)
+  (let ((entry (get-or chosen cur nil)))
+    (if (null entry) (cons cur acc)
+      (chain-to chosen (ms entry "consumer") (cons cur acc)))))
+
+;; Registers one requirement without fetching it or copying ancestor chains. Each chosen entry stores only its
+;; parent consumer name so chains are rebuilt on demand for diagnostics, while resolve-graph runs O(V+E) DFS.
+(def- register-one ((work any) (state any) (consumer str) (req any)) -> any
   (let* ((the-name (ms req "name"))
          (label (cat "package '" the-name "'"))
          (root-name (ms work "root-name"))
-         (full-chain (append chain (list the-name)))
          (wanted (mg req "source"))
-         (override (get-or (mg work "overrides") the-name nil)))
+         (override (get-or (mg work "overrides") the-name nil))
+         (chosen-map (mg state "chosen")))
     (cond
       ((equal the-name root-name)
-       (error (cat label ": expected dependencies to be other packages, but " (core/chain-render full-chain)
+       (error (cat label ": expected dependencies to be other packages, but "
+                   (core/chain-render (chain-to chosen-map consumer (list the-name)))
                    " depends on the root itself; remove that requirement")))
       ((equal the-name consumer)
-       (error (cat label ": expected a package not to depend on itself, but " (core/chain-render full-chain)
+       (error (cat label ": expected a package not to depend on itself, but "
+                   (core/chain-render (chain-to chosen-map consumer (list the-name)))
                    " does; remove the self-dependency")))
-      ((core/str-in-p the-name chain)
-       (error (cat label ": expected an acyclic dependency graph, found the cycle " (core/chain-render full-chain)
-                   "; break the cycle in one of those manifests")))
       (t
-       (let ((chosen (get-or (mg state "chosen") the-name nil)))
+       (let ((chosen (get-or chosen-map the-name nil)))
          (cond
            ((and (not (null chosen)) (null override)
                  (not (equal (ms chosen "render") (core/source-render wanted))))
-            (conflict-error the-name chosen full-chain wanted))
+            (conflict-error the-name chosen-map chosen (chain-to chosen-map consumer (list the-name)) wanted))
            ((and (not (null chosen)) (null override) (not (equal consumer root-name))
                  (core/source-local-p wanted))
-            (local-source-error the-name full-chain wanted))
+            (local-source-error the-name (chain-to chosen-map consumer (list the-name)) wanted))
            ((not (null chosen)) (add-edge state consumer the-name (mg req "max-caps")))
            (t
             (add-edge (put (put (put state "chosen"
-                                     (put (mg state "chosen") the-name
-                                          (put (put (put (put (put (put (map)
+                                     (put chosen-map the-name
+                                          (put (put (put (put (put (map)
                                             "render" (core/source-render wanted))
                                             "description" (core/source-description wanted))
-                                            "chain" full-chain)
                                             "consumer" consumer)
                                             "wanted" wanted)
                                             "source" (if (null override) wanted (mg override "source")))))
@@ -1063,9 +1067,9 @@
                       consumer the-name (mg req "max-caps")))))))))
 
 ;; Registers a consumer's requirements in name order, so errors don't depend on declaration order.
-(def- register-deps ((work any) (state any) (consumer str) (deps (list any)) (chain (list str))) -> any
+(def- register-deps ((work any) (state any) (consumer str) (deps (list any))) -> any
   (if (null deps) state
-    (register-deps work (register-one work state consumer (car deps) chain) consumer (cdr deps) chain)))
+    (register-deps work (register-one work state consumer (car deps)) consumer (cdr deps))))
 
 ;; Fetches queued packages in the order their requirements arrived. The local-source check for a first
 ;; requirement waits until here, so conflicting siblings report the conflict rather than one side's spelling.
@@ -1080,7 +1084,7 @@
         (cond
           ((and (null override) (not (equal (ms chosen "consumer") (ms work "root-name")))
                 (core/source-local-p (mg chosen "wanted")))
-           (local-source-error the-name (mg chosen "chain") (mg chosen "wanted")))
+           (local-source-error the-name (chain-to (mg state "chosen") the-name nil) (mg chosen "wanted")))
           (t
            (let* ((old (get-or (mg work "old") the-name nil))
                   (update-p (or (mg work "update-all") (equal (ms work "update-name") the-name)))
@@ -1090,8 +1094,7 @@
                   (state1 (put state0 "packages" (put (mg state0 "packages") the-name pkg))))
              (resolve-queue ctx work
                             (register-deps work state1 the-name
-                                           (core/sort-by-key (mg (mg pkg "manifest") "deps") "name")
-                                           (mg chosen "chain"))))))))))
+                                           (core/sort-by-key (mg (mg pkg "manifest") "deps") "name"))))))))))
 
 ;; Groups dependency edges by target package name in one pass.
 (def- group-grants ((edges (list any)) (m any)) -> any
@@ -1161,7 +1164,7 @@
          (work2 (put work "update-name" update-name))
          (state0 (put (put (put (put (put (map) "packages" (map)) "chosen" (map)) "edges" nil) "names" nil)
                       "queue" (q-empty)))
-         (state (resolve-queue ctx work2 (register-deps work2 state0 root-name direct (list root-name))))
+         (state (resolve-queue ctx work2 (register-deps work2 state0 root-name direct)))
          (names (s/sort-strings (mg state "names")))
          (_o (check-overrides-used (mg manifest "overrides") (mg state "packages")))
          (packages (finalize-packages state names (group-grants (mg state "edges") (map)) nil))
@@ -1544,6 +1547,11 @@
                       nil)
                     (package-lib-paths ctx (mg graph "packages") nil)))))
 
+;; Builds a case-folded set map of entry-directory filenames in one pass.
+(def- folded-names-set ((names (list str)) (m any)) -> any
+  (if (null names) m
+    (folded-names-set (cdr names) (put m (core/ascii-lower (car names)) t))))
+
 ;; Rejects anything beside the entry file that shadows a package namespace, since the entry directory wins
 ;; over every library root and namespace uniqueness alone can't see that.
 (def- check-entry-shadow ((ctx any) (graph any) (entry str)) -> bool (!fs-ro !try)
@@ -1552,26 +1560,20 @@
       ((not (equal (st-kind (stat full)) "file"))
        (error (cat "expected --entry to name a regular file, found none at " full "; pass the build's entry file")))
       (t (entry-shadow-loop (graph-owners (mg graph "root") (mg graph "packages"))
-                            (dir-names (dirname full)) full)))))
+                            (folded-names-set (dir-names (dirname full)) (map)) full)))))
 
-;; Checks each namespace against the entry directory listing, folded for portable filesystems.
-(def- entry-shadow-loop ((owners (list any)) (names (list str)) (entry str)) -> bool
+;; Checks each namespace against the case-folded entry directory set in O(1) per owner.
+(def- entry-shadow-loop ((owners (list any)) (folded-set any) (entry str)) -> bool
   (if (null owners) t
     (let ((ns (ms (car owners) "namespace")))
       (cond
-        ((fx= (len ns) 0) (entry-shadow-loop (cdr owners) names entry))
-        ((shadowed-p ns names)
+        ((fx= (len ns) 0) (entry-shadow-loop (cdr owners) folded-set entry))
+        ((let ((folded (core/ascii-lower ns)))
+           (or (has folded-set folded) (has folded-set (cat folded ".aln"))))
          (error (cat "package '" (ms (car owners) "name") "': expected nothing beside the entry file " entry
                      " to shadow namespace " ns ", but that directory carries " ns " or " ns
                      ".aln; move the entry file or rename what sits beside it")))
-        (t (entry-shadow-loop (cdr owners) names entry))))))
-
-;; True when a directory listing can shadow a namespace.
-(def- shadowed-p ((ns str) (names (list str))) -> bool
-  (cond ((null names) nil)
-        ((let ((folded (core/ascii-lower (car names))))
-           (or (equal folded ns) (equal folded (cat ns ".aln")))) t)
-        (t (shadowed-p ns (cdr names)))))
+        (t (entry-shadow-loop (cdr owners) folded-set entry))))))
 
 ;; One --lib-dir line per root, or one shell-quoted line a Makefile can use as it stands.
 (def- lib-dirs-lines ((dirs (list str)) (acc (list str))) -> str

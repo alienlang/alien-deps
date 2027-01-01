@@ -2430,6 +2430,120 @@
             (err-has "duplicate grant rejected" r-dg (list "one grant" "my-app"))
             (err-has "duplicate locked dep rejected" r-dd (list "once"))))))
 
+;; Builds n generated filenames as manifest text entries or creates them on disk.
+(def- gen-list-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse acc) " ")
+    (gen-list-loop (fx+ i 1) n (cons (qs (cat "gen/g" (str i) ".txt")) acc))))
+
+;; Creates n tiny generated files under dir/gen.
+(def- make-gen-files ((dir str) (i i64) (n i64)) -> bool (!io !fs-ro !fs !exec !try)
+  (if (fx>= i n) t
+    (progn (wf (j dir (cat "gen/g" (str i) ".txt")) "x")
+           (make-gen-files dir (fx+ i 1) n))))
+
+;; Checks listed-file duplicate/missing rejections and a 2000-entry generated list through lock and verify.
+(def- t-listed-files-scale-and-dups ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((p-dupg (write-root (j dir "dup-gen")
+                   (root-manifest ctx "my-app" "  (generated \"a.txt\" \"a.txt\")\n")))
+         (p-dupl (write-root (j dir "dup-lic")
+                   (cat "(alien-package\n"
+                        "  (format 1)\n"
+                        "  (name my-app)\n"
+                        "  (version \"0.1.0\")\n"
+                        "  (license \"MIT\")\n"
+                        "  (license-files \"LICENSE\" \"LICENSE\")\n"
+                        "  (caps io)\n"
+                        "  (toolchain (version " (qs (c-version ctx)) "))\n"
+                        ")\n")))
+         (p-miss (write-root (j dir "miss-gen")
+                   (root-manifest ctx "my-app" "  (generated \"missing.txt\")\n")))
+         (pg (j dir "big-gen"))
+         (_mg (progn (sh/mkdir-p (j pg "gen"))
+                     (make-gen-files pg 0 1000)
+                     (simple-pkg pg "gen-lib" "genlib" "none"
+                       (cat "  (generated " (gen-list-loop 0 1000 nil) ")\n"))))
+         (app (write-root (j dir "app")
+                (root-manifest ctx "my-app" (deps-clause (list (dpath "gen-lib" "../big-gen" "")))))))
+    (first-bad
+      (list (err-has "duplicate generated rejected" (lock ctx p-dupg) (list "twice" "a.txt"))
+            (err-has "duplicate license-files rejected" (lock ctx p-dupl) (list "twice" "LICENSE"))
+            (err-has "missing generated rejected" (lock ctx p-miss) (list "missing.txt"))
+            (ok-ck "lock 1000 generated files" (d ctx (list "lock" "--offline") app nil))
+            (ok-ck "verify 1000 generated files" (d ctx (list "verify" "--offline") app nil))))))
+
+;; Creates n non-colliding sibling files inside an entry directory.
+(def- make-sibling-files ((dir str) (i i64) (n i64)) -> bool (!io !fs-ro !fs !exec !try)
+  (if (fx>= i n) t
+    (progn (wf (j dir (cat "sib" (str i) ".txt")) "s")
+           (make-sibling-files dir (fx+ i 1) n))))
+
+;; Checks case-folded entry shadowing rejections and a wide sibling directory.
+(def- t-entry-shadow-case-and-scale ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((_pkg (simple-pkg (j dir "dep") "dep-lib" "deplib" "none" ""))
+         (proj (write-root (j dir "app")
+                 (root-manifest ctx "my-app" (deps-clause (list (dpath "dep-lib" "../dep" ""))))))
+         (_lk (d ctx (list "lock" "--offline") proj nil))
+         (e1 (j dir "e1/main.aln"))
+         (_w1 (progn (wf e1 "1\n") (wf (j dir "e1/DEPLIB.ALN") "shadow\n")))
+         (e2 (j dir "e2/main.aln"))
+         (_w2 (progn (wf e2 "1\n") (sh/mkdir-p (j dir "e2/DepLib"))))
+         (e3 (j dir "e3/main.aln"))
+         (_w3 (progn (wf e3 "1\n") (make-sibling-files (j dir "e3") 0 400)))
+         (r1 (d ctx (list "lib-dirs" "--offline") proj (list "--entry" e1)))
+         (r2 (d ctx (list "lib-dirs" "--offline") proj (list "--entry" e2)))
+         (r3 (d ctx (list "lib-dirs" "--offline") proj (list "--entry" e3))))
+    (first-bad
+      (list (err-has "case-folded .ALN shadow rejected" r1 (list "deplib" "shadow"))
+            (err-has "case-folded dir shadow rejected" r2 (list "deplib" "shadow"))
+            (ok-ck "400 non-colliding entry siblings pass" r3)))))
+
+;; Builds a linear chain c0 -> c1 -> ... -> c(n-1) under base.
+(def- make-chain-pkgs ((base str) (i i64) (n i64) (back-to str)) -> bool (!io !fs-ro !fs !exec !try)
+  (if (fx>= i n) t
+    (let* ((name (cat "c" (str i)))
+           (ns (cat "cns" (str i)))
+           (pd (j base name))
+           (next (cond ((fx< (fx+ i 1) n) (cat "c" (str (fx+ i 1))))
+                       ((fx> (len back-to) 0) back-to)
+                       (t "")))
+           (dcls (if (fx= (len next) 0) "" (deps-clause (list (dpath next (cat "../" next) ""))))))
+      (progn (sh/mkdir-p (j pd "lib"))
+             (wf (j pd "alien.sexp")
+                 (cat "(alien-package (format 1) (name " name ") (namespace " ns
+                      ") (version \"0.1.0\") (license \"MIT\") (lib \"lib\") (caps none)\n" dcls ")\n"))
+             (wf (j pd (cat "lib/" ns ".aln"))
+                 (cat "(module " ns " (export v) (def v () -> i64 " (str i) "))\n"))
+             (make-chain-pkgs base (fx+ i 1) n back-to)))))
+
+;; Checks a 500-deep chain, a deep cycle rejection, and full chain reconstruction on local-source errors.
+(def- t-deep-chain-and-errors ((ctx (vec any)) (dir str)) -> str (!io !fs-ro !fs !exec !try)
+  (let* ((ch-dir (j dir "ch"))
+         (_c (make-chain-pkgs ch-dir 0 500 ""))
+         (ch-app (write-root (j dir "ch-app")
+                   (root-manifest ctx "my-app"
+                     (cat (deps-clause (list (dpath "c0" "../ch/c0" "")))
+                          "  (overrides\n" (hd-clauses "c" "ch" 0 500 nil) "  )\n"))))
+         (cy-dir (j dir "cy"))
+         (_cy (make-chain-pkgs cy-dir 0 20 "c0"))
+         (cy-app (write-root (j dir "cy-app")
+                   (root-manifest ctx "my-app"
+                     (cat (deps-clause (list (dpath "c0" "../cy/c0" "")))
+                          "  (overrides\n" (hd-clauses "c" "cy" 0 20 nil) "  )\n"))))
+         (ls-dir (j dir "ls"))
+         (_ls (make-chain-pkgs ls-dir 0 4 ""))
+         (ls-app (write-root (j dir "ls-app")
+                   (root-manifest ctx "my-app"
+                     (cat (deps-clause (list (dpath "c0" "../ls/c0" "")))
+                          "  (overrides\n" (hd-clauses "c" "ls" 0 3 nil) "  )\n")))))
+    (first-bad
+      (list (ok-ck "lock 500-deep chain" (d ctx (list "lock" "--offline") ch-app nil))
+            (ok-ck "caps 500-deep chain" (d ctx (list "caps" "--offline") ch-app nil))
+            (ok-ck "verify 500-deep chain" (d ctx (list "verify" "--offline") ch-app nil))
+            (err-has "deep cycle rejected with chain" (d ctx (list "lock" "--offline") cy-app nil)
+                     (list "cycle" "my-app -> c0" "c19 -> c0"))
+            (err-has "local-source error reconstructs full chain" (d ctx (list "lock" "--offline") ls-app nil)
+                     (list "my-app -> c0 -> c1 -> c2 -> c3"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Registry, toolchain resolution, and the runner
 ;; ---------------------------------------------------------------------------
@@ -2509,6 +2623,9 @@
     "unreadable-lock-refused"
     "locked-validation-scales"
     "high-degree-locked-graph"
+    "listed-files-scale-and-dups"
+    "entry-shadow-case-and-scale"
+    "deep-chain-and-errors"
     "no-install-script-runs"
     "official-side-repository"))
 
@@ -2587,6 +2704,9 @@
       ((equal name "unreadable-lock-refused") (t-unreadable-lock-refused ctx dir))
       ((equal name "locked-validation-scales") (t-locked-validation-scales ctx dir))
       ((equal name "high-degree-locked-graph") (t-high-degree-locked-graph ctx dir))
+      ((equal name "listed-files-scale-and-dups") (t-listed-files-scale-and-dups ctx dir))
+      ((equal name "entry-shadow-case-and-scale") (t-entry-shadow-case-and-scale ctx dir))
+      ((equal name "deep-chain-and-errors") (t-deep-chain-and-errors ctx dir))
       ((equal name "no-install-script-runs") (t-no-install-script ctx dir))
       ((equal name "official-side-repository") (t-official-side-repo ctx dir))
       (t (cat "no such test: " name))))

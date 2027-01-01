@@ -490,20 +490,21 @@
         (fail label "expected (format 1), found another shape; fix the field"))))
 
   ;; Reads string arguments, rejecting any other atom and any duplicate.
-  (def- text-list-loop ((label str) (field str) (a (list any)) (acc (list str))) -> (list str)
+  (def- text-list-loop ((label str) (field str) (a (list any)) (seen any) (acc (list str))) -> (list str)
     (cond
       ((null a) (reverse acc))
       ((not (x/text-p (car a)))
        (fail label (cat "expected strings inside (" field " ...), found something else; fix the field")))
-      ((str-in-p (x/text-value (car a)) acc)
+      ((has seen (x/text-value (car a)))
        (fail label (cat "expected each entry of (" field " ...) once, found '" (clean-diag (x/text-value (car a)))
                         "' twice; remove the duplicate")))
-      (t (text-list-loop label field (cdr a) (cons (x/text-value (car a)) acc)))))
+      (t (text-list-loop label field (cdr a) (put seen (x/text-value (car a)) t)
+                         (cons (x/text-value (car a)) acc)))))
 
   ;; Reads a field of distinct strings, allowing the field itself to be absent.
   (def- text-list ((label str) (m any) (field str)) -> (list str)
     (if (has m field)
-      (let ((xs (text-list-loop label field (args (get m field)) nil)))
+      (let ((xs (text-list-loop label field (args (get m field)) (map) nil)))
         (if (null xs) (fail label (cat "expected at least one string inside (" field " ...), found none; add one or drop the field")) xs))
       nil))
 
@@ -954,11 +955,15 @@
          (check-module-namespace label ns (cdr modules)
                                  (if (or (equal mod ns) (s/starts-with mod (cat ns "."))) bad (cons mod bad)))))))
 
+  ;; Builds a persistent set map from a list of strings in one pass.
+  (def- string-set ((xs (list str)) (m any)) -> any
+    (if (null xs) m (string-set (cdr xs) (put m (car xs) t))))
+
   ;; Rejects listed license or generated files that the tree does not carry.
-  (def- check-listed-files ((label str) (field str) (wanted (list str)) (paths (list str))) -> bool
+  (def- check-listed-files ((label str) (field str) (wanted (list str)) (path-set any)) -> bool
     (cond
       ((null wanted) t)
-      ((str-in-p (car wanted) paths) (check-listed-files label field (cdr wanted) paths))
+      ((has path-set (car wanted)) (check-listed-files label field (cdr wanted) path-set))
       (t (fail label (cat "expected the " field " file '" (car wanted)
                           "' inside the package tree, found no such file; commit it or fix the manifest")))))
 
@@ -966,9 +971,10 @@
   ;; least one module in a declared namespace; a root with no modules needs no namespace at all.
   (def validate-package-files ((label str) (manifest any) (paths (list str)) (dependency-p bool)) -> (list any)
     (let* ((modules (package-modules label (ms manifest "lib") paths))
+           (path-set (string-set paths (map)))
            (ns (ms manifest "namespace")))
       (cond
-        ((and dependency-p (not (str-in-p "alien.sexp" paths)))
+        ((and dependency-p (not (has path-set "alien.sexp")))
          (fail label "expected alien.sexp at the package root, found none; the source or subdir points at the wrong directory"))
         ((and dependency-p (fx= (len ns) 0))
          (fail label "expected a (namespace ...) in a dependency, found none; the package author has to declare one"))
@@ -977,8 +983,8 @@
         ((and (pairp modules) (fx= (len ns) 0))
          (fail label "expected a (namespace ...) because the library directory exposes modules, found none; declare the namespace those modules live in"))
         (t
-         (let* ((_l (check-listed-files label "license" (mget manifest "license-files") paths))
-                (_g (check-listed-files label "generated" (mget manifest "generated") paths))
+         (let* ((_l (check-listed-files label "license" (mget manifest "license-files") path-set))
+                (_g (check-listed-files label "generated" (mget manifest "generated") path-set))
                 (_n (if (fx> (len ns) 0) (check-module-namespace label ns modules nil) t)))
            modules)))))
 
